@@ -907,6 +907,25 @@ impl Space {
         }
         best
     }
+
+    /// The simplest grid node (smallest k-smooth denominator, then nearest) within `tol` of `u`;
+    /// falls back to the nearest node when nothing simple is close enough.
+    pub fn snap_simplest(&self, u: f64, max_den: u64, tol: f64) -> (Dim, f64) {
+        let u = u.max(0.0);
+        for d in smooth_dens(self.k, max_den) {
+            let n = (u * d as f64).round() as i64;
+            if n <= 0 {
+                continue;
+            }
+            let v = n as f64 / d as f64;
+            if (v - u).abs() <= tol
+                && let Some(nd) = factor_small(n as u128, self.k)
+            {
+                return (nd.div(&Dim::int(d)), v);
+            }
+        }
+        self.snap_cursor(u, max_den)
+    }
 }
 
 /// k-smooth denominators up to `max_den`, ascending.

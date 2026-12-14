@@ -1,4 +1,8 @@
+mod analysis;
 mod app;
+mod edit;
+mod joins;
+mod section;
 mod export;
 mod gl3d;
 mod model;

@@ -19,6 +19,18 @@ impl P2 {
     }
 }
 
+/// Reference to one element of the document (selection, editing, analysis).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ElemRef {
+    Wall(usize),
+    Column(usize),
+    Guide(usize),
+    Room(usize),
+    Curve(usize),
+    Stair(usize),
+    Roof(usize),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpeningKind {
     Door,
@@ -125,9 +137,67 @@ pub struct Curve {
     pub sweep: Dim,
     pub thick: Dim,
     pub height: Dim,
+    #[serde(default)]
+    pub openings: Vec<ArcOpening>,
+}
+
+/// Opening in a curved wall: it spans the parameter angles [a, a + span] (turns, both on the angular
+/// grid; a + span is an engine addition). Its chord width is derived, so it appears only at Ψ.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArcOpening {
+    pub kind: OpeningKind,
+    pub name: String,
+    pub a: Dim,
+    pub span: Dim,
+    pub sill: Dim,
+    pub head: Dim,
 }
 
 impl Curve {
+    /// Render-only point at parameter angle t (turns), offset `extra` along the normal.
+    pub fn at(&self, t: f64, extra: f64) -> [f64; 2] {
+        let (cx, cy) = (self.c.x.to_f64(), self.c.y.to_f64());
+        let (rx, ry) = (self.rx.to_f64(), self.ry.to_f64());
+        let th = t * std::f64::consts::TAU;
+        let (c, s) = (th.cos(), th.sin());
+        let (nx, ny) = (ry * c, rx * s);
+        let nl = (nx * nx + ny * ny).sqrt().max(1e-12);
+        [cx + rx * c + extra * nx / nl, cy + ry * s + extra * ny / nl]
+    }
+    /// Render-only polyline over the parameter range [t0, t1] (turns).
+    pub fn points_range(&self, t0: f64, t1: f64, extra: f64) -> Vec<[f64; 2]> {
+        let n = (((t1 - t0) * 96.0).ceil() as usize).max(2);
+        (0..=n).map(|k| self.at(t0 + (t1 - t0) * k as f64 / n as f64, extra)).collect()
+    }
+    /// Render-only: pieces along the curve (t0, t1 in turns, opening).
+    pub fn pieces(&self) -> Vec<(f64, f64, Option<&ArcOpening>)> {
+        let (a0, a1) = (self.a0.to_f64(), self.a0.to_f64() + self.sweep.to_f64());
+        let mut ops: Vec<(f64, f64, &ArcOpening)> = self
+            .openings
+            .iter()
+            .map(|o| {
+                let mut a = o.a.to_f64();
+                if self.closed() {
+                    a = a.rem_euclid(1.0);
+                }
+                (a, a + o.span.to_f64(), o)
+            })
+            .collect();
+        ops.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut out = vec![];
+        let mut cur = a0;
+        for (a, b, o) in ops {
+            if a > cur {
+                out.push((cur, a, None));
+            }
+            out.push((a, b, Some(o)));
+            cur = b;
+        }
+        if a1 > cur {
+            out.push((cur, a1, None));
+        }
+        out
+    }
     /// Render-only polyline of the centre line.
     pub fn points(&self, extra: f64) -> Vec<[f64; 2]> {
         let (cx, cy) = (self.c.x.to_f64(), self.c.y.to_f64());
@@ -150,7 +220,25 @@ impl Curve {
     }
 }
 
-/// Straight flight. riser = H·n⁻¹ and run = going·(n−1) are group ops (n, n−1 a Størmer pair).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StairShape {
+    #[default]
+    Straight,
+    /// Two flights of m = n/2 risers with a half landing; (m, m−1) is the Størmer pair.
+    U,
+    /// Winder treads around a newel: each tread turns sweep·n⁻¹ (a group op).
+    Spiral,
+}
+
+impl StairShape {
+    pub const ALL: [(StairShape, &'static str); 3] = [(StairShape::Straight, "Straight"), (StairShape::U, "U (half landing)"), (StairShape::Spiral, "Spiral")];
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|s| s.0 == self).map(|s| s.1).unwrap_or("")
+    }
+}
+
+/// Stair up to the next storey. Straight: riser = H·n⁻¹, run = going·(n−1) (n, n−1 a Størmer pair).
+/// U: n = 2m, each flight runs going·(m−1). Spiral: `width` is the radius, each tread turns sweep·n⁻¹.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Stair {
     pub level: usize,
@@ -163,9 +251,70 @@ pub struct Stair {
     pub riser: Dim,
     pub going: Dim,
     pub run: Dim,
+    #[serde(default)]
+    pub shape: StairShape,
+    /// Spiral: total turn (turns).
+    #[serde(default)]
+    pub sweep: Dim,
 }
 
 impl Stair {
+    /// Render-only centre of a spiral: one radius ahead of `at` along the climbing direction, so
+    /// the stair occupies the same band as a straight flight starting at `at` (for other shapes, `at`).
+    pub fn centre(&self) -> [f64; 2] {
+        let [x, y] = self.at.f();
+        if self.shape != StairShape::Spiral {
+            return [x, y];
+        }
+        let (u, r) = (self.dir_v(), self.width.to_f64());
+        [x + u[0] * r, y + u[1] * r]
+    }
+    /// Render-only angle (radians) of a spiral's first tread: the side facing `at`.
+    pub fn start_angle(&self) -> f64 {
+        (self.dir as f64 + 2.0) * std::f64::consts::FRAC_PI_2
+    }
+    /// Render-only footprint polygons (each convex).
+    pub fn footprint(&self) -> Vec<Vec<[f64; 2]>> {
+        match self.shape {
+            StairShape::Straight => vec![self.quad().to_vec()],
+            StairShape::U => {
+                let (f1, f2, landing) = self.u_parts();
+                vec![f1.to_vec(), f2.to_vec(), landing.to_vec()]
+            }
+            StairShape::Spiral => {
+                let [cx, cy] = self.centre();
+                let r = self.width.to_f64();
+                vec![(0..48).map(|k| { let a = k as f64 / 48.0 * std::f64::consts::TAU; [cx + r * a.cos(), cy + r * a.sin()] }).collect()]
+            }
+        }
+    }
+    /// Render-only: U stair flight 1, flight 2 (returning on the +n side) and the landing.
+    pub fn u_parts(&self) -> ([[f64; 2]; 4], [[f64; 2]; 4], [[f64; 2]; 4]) {
+        let u = self.dir_v();
+        let n = [-u[1], u[0]];
+        let [x, y] = self.at.f();
+        let (w, r) = (self.width.to_f64(), self.run.to_f64());
+        let p = |s: f64, c: f64| [x + u[0] * s + n[0] * c, y + u[1] * s + n[1] * c];
+        let f1 = [p(0.0, w / 2.0), p(0.0, -w / 2.0), p(r, -w / 2.0), p(r, w / 2.0)];
+        let f2 = [p(0.0, 1.5 * w), p(0.0, w / 2.0), p(r, w / 2.0), p(r, 1.5 * w)];
+        let landing = [p(r, 1.5 * w), p(r, -w / 2.0), p(r + w, -w / 2.0), p(r + w, 1.5 * w)];
+        (f1, f2, landing)
+    }
+    /// Render-only wedge of tread k of a spiral stair (core radius r0).
+    pub fn wedge(&self, k: u32) -> Vec<[f64; 2]> {
+        let [cx, cy] = self.centre();
+        let r = self.width.to_f64();
+        let r0 = r * 0.18;
+        let step = self.sweep.to_f64() / self.risers.max(1) as f64 * std::f64::consts::TAU;
+        let a0 = self.start_angle() + step * k as f64;
+        let mut v = vec![[cx + r0 * a0.cos(), cy + r0 * a0.sin()]];
+        for i in 0..=4 {
+            let a = a0 + step * i as f64 / 4.0;
+            v.push([cx + r * a.cos(), cy + r * a.sin()]);
+        }
+        v.push([cx + r0 * (a0 + step).cos(), cy + r0 * (a0 + step).sin()]);
+        v
+    }
     pub fn dir_v(&self) -> [f64; 2] {
         [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]][self.dir as usize % 4]
     }
@@ -211,6 +360,19 @@ pub struct Roof {
     /// Ridge parallel to x (else y). For a shed roof: the high side is +y (else +x).
     pub ridge_x: bool,
     pub rafter: Option<Surd>,
+    /// Glazed fraction f ∈ D_k: dome oculus radius f·r, flat rooflight f × f of the plan, a skylight
+    /// band of f of each slope. Glazed area = f²·plan (or f·slope) — a group op.
+    #[serde(default)]
+    pub glazing: Option<Dim>,
+}
+
+/// Section cut: the line y = pos (`along_x`) or x = pos, looking towards +y / +x (or the opposite
+/// with `flip`). Placed outside the building it is an elevation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SectionLine {
+    pub along_x: bool,
+    pub pos: Dim,
+    pub flip: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -284,6 +446,8 @@ pub struct Doc {
     /// The storey new elements are drawn on.
     #[serde(default)]
     pub active_level: usize,
+    #[serde(default)]
+    pub section: Option<SectionLine>,
     pub catalog: Vec<CatalogItem>,
     pub log: Vec<LogEntry>,
 }
@@ -307,6 +471,7 @@ impl Doc {
             roofs: vec![],
             levels: default_levels(),
             active_level: 0,
+            section: None,
             catalog: default_catalog(),
             log: vec![],
         };
@@ -409,18 +574,27 @@ impl Doc {
         }
         for c in &mut self.curves {
             v.extend([&mut c.c.x, &mut c.c.y, &mut c.rx, &mut c.ry, &mut c.a0, &mut c.sweep, &mut c.thick, &mut c.height]);
+            for o in &mut c.openings {
+                v.extend([&mut o.a, &mut o.span, &mut o.sill, &mut o.head]);
+            }
         }
         for st in &mut self.stairs {
-            v.extend([&mut st.at.x, &mut st.at.y, &mut st.width, &mut st.riser, &mut st.going, &mut st.run]);
+            v.extend([&mut st.at.x, &mut st.at.y, &mut st.width, &mut st.riser, &mut st.going, &mut st.run, &mut st.sweep]);
         }
         for r in &mut self.roofs {
             v.extend([&mut r.c.x, &mut r.c.y, &mut r.hx, &mut r.hy, &mut r.pitch, &mut r.rise]);
             if let Some(rf) = &mut r.rafter {
                 v.push(&mut rf.sq);
             }
+            if let Some(g) = &mut r.glazing {
+                v.push(g);
+            }
         }
         for l in &mut self.levels {
             v.extend([&mut l.elevation, &mut l.height]);
+        }
+        if let Some(sl) = &mut self.section {
+            v.push(&mut sl.pos);
         }
         for (_, d) in &mut self.secondary_units {
             v.push(d);
@@ -643,7 +817,7 @@ impl Doc {
             format!("enclosed area = π·rx·ry·sweep = π·{} U²", rx.mul(&ry).mul(&sweep).fmt_frac()),
         ]);
         let n = self.space.n();
-        let mut cv = Curve { kind, level: self.active_level, c, rx, ry, a0, sweep, thick, height };
+        let mut cv = Curve { kind, level: self.active_level, c, rx, ry, a0, sweep, thick, height, openings: vec![] };
         for x in [&mut cv.c.x, &mut cv.c.y, &mut cv.rx, &mut cv.ry, &mut cv.a0, &mut cv.sweep, &mut cv.thick, &mut cv.height] {
             x.embed(n);
         }
@@ -653,44 +827,74 @@ impl Doc {
 
     // ───────────── stairs
 
-    /// Plan a straight flight up to the next storey without changing the document. `risers = 0` chooses
-    /// n automatically: the Størmer pair (n, n−1 both k-smooth) whose riser is closest to 175 mm; the
-    /// going follows Blondel 2r + g = 630 mm. Returns (n, riser, going, run, required k, trace).
-    pub fn stair_plan(&self, risers: u32) -> Result<(u64, Dim, Dim, Dim, u32, Vec<String>), String> {
+    /// Plan a stair up to the next storey without changing the document. `risers = 0` chooses n
+    /// automatically (closest riser to 175 mm; spirals 190 mm):
+    /// * straight: n, n−1 a Størmer pair; riser = H·n⁻¹, run = going·(n−1);
+    /// * U: n = 2m with (m, m−1) a Størmer pair; each flight runs going·(m−1);
+    /// * spiral: n smooth; each tread turns sweep·n⁻¹, the walk-line going is π·(4/3·r·sweep·n⁻¹).
+    /// The going of straight flights follows Blondel 2r + g = 630 mm.
+    pub fn stair_plan(&self, risers: u32, shape: StairShape, width: &Dim) -> Result<StairPlan, String> {
         let h = self.level(self.active_level).height.clone();
         let um = self.unit.unit_m_f64();
         let mm = |d: &Dim| d.to_f64() * um * 1000.0;
-        let cands = smooth::stormer(self.space.k, 3, 60);
-        let n = if risers >= 2 {
-            risers as u64
-        } else {
-            *cands.iter().min_by(|a, b| (mm(&h) / **a as f64 - 175.0).abs().total_cmp(&(mm(&h) / **b as f64 - 175.0).abs())).ok_or("no Størmer pair")?
+        let k = self.space.k;
+        let target = if shape == StairShape::Spiral { 190.0 } else { 175.0 };
+        let closest = |c: &[u64], f: &dyn Fn(u64) -> u64| -> Option<u64> { c.iter().copied().min_by(|a, b| (mm(&h) / f(*a) as f64 - target).abs().total_cmp(&(mm(&h) / f(*b) as f64 - target).abs())) };
+        let mut tr = vec![];
+        let (n, m) = match shape {
+            StairShape::Straight => {
+                let c = smooth::stormer(k, 3, 60);
+                tr.push(format!("Størmer pairs (n, n−1 both {k}-smooth) ≤ 60: {c:?}"));
+                let n = if risers >= 2 { risers as u64 } else { closest(&c, &|n| n).ok_or("no Størmer pair")? };
+                (n, n)
+            }
+            StairShape::U => {
+                let c = smooth::stormer(k, 2, 30);
+                tr.push(format!("U stair: n = 2m with (m, m−1) a Størmer pair, m ∈ {c:?}"));
+                let m = if risers >= 2 { (risers as u64).div_ceil(2) } else { closest(&c, &|m| 2 * m).ok_or("no Størmer pair")? };
+                (2 * m, m)
+            }
+            StairShape::Spiral => {
+                let c: Vec<u64> = (6..=60).filter(|&v| smooth::factor_small(v as u128, k).is_some()).collect();
+                let n = if risers >= 2 { risers as u64 } else { closest(&c, &|n| n).ok_or("no smooth n")? };
+                (n, n)
+            }
         };
         let (nd, k1) = self.space.admit_q(&Q::int(n as i64))?;
-        let (nd1, k2) = self.space.admit_q(&Q::int(n as i64 - 1))?;
+        // m − 1 multiplies the going of a flight; a spiral has no flight (run = 0)
+        let (md1, k2) = if shape == StairShape::Spiral { (Dim::Zero, 0) } else { self.space.admit_q(&Q::int(m as i64 - 1))? };
         let riser = h.div(&nd);
         let r_mm = mm(&riser);
-        let g_mm = 630.0 - 2.0 * r_mm;
-        let (going, eps) = self.snap_mm(&format!("{g_mm:.1}")).ok_or("going")?;
-        let run = going.mul(&nd1);
-        let tr = vec![
-            format!("Størmer pairs (n, n−1 both {}-smooth) ≤ 60: {:?}", self.space.k, cands),
-            format!("riser = H·n⁻¹ = {} · {n}⁻¹ = {} U = {r_mm:.1} mm (group op)", h.fmt_frac(), riser.fmt_frac()),
-            format!("Blondel 2r + g = 630 mm → g = {g_mm:.1} mm → snapped going {} U (ε {eps:.2} mm)", going.fmt_frac()),
-            format!("run = going·(n−1) = {}·{} = {} U = {} (group op)", going.fmt_frac(), n - 1, run.fmt_frac(), self.unit.fmt_mm(&run)),
-        ];
-        Ok((n, riser, going, run, k1.max(k2), tr))
+        tr.push(format!("riser = H·n⁻¹ = {} · {n}⁻¹ = {} U = {r_mm:.1} mm (group op)", h.fmt_frac(), riser.fmt_frac()));
+        let (going, run, sweep) = if shape == StairShape::Spiral {
+            // walk line at 2/3 of the radius; pick the total turn whose walk-line going is closest to 230 mm
+            let sweeps = [Dim::frac(1, 2), Dim::frac(3, 4), Dim::one(), Dim::frac(5, 4), Dim::frac(3, 2)];
+            let coef = |sw: &Dim| Dim::frac(4, 3).mul(width).mul(sw).div(&nd);
+            let sw = sweeps.iter().min_by(|a, b| (mm(&coef(a)) * std::f64::consts::PI - 230.0).abs().total_cmp(&(mm(&coef(b)) * std::f64::consts::PI - 230.0).abs())).unwrap().clone();
+            let g = coef(&sw);
+            tr.push(format!("tread turn = sweep·n⁻¹ = {}·{n}⁻¹ = {} turn ({:.2}°, group op)", sw.fmt_frac(), sw.div(&nd).fmt_frac(), sw.to_f64() / n as f64 * 360.0));
+            tr.push(format!("walk-line going (r·2/3) = π·{} U ≈ {:.0} mm — π stays symbolic", g.fmt_frac(), mm(&g) * std::f64::consts::PI));
+            (g, Dim::Zero, sw)
+        } else {
+            let g_mm = 630.0 - 2.0 * r_mm;
+            let (going, eps) = self.snap_mm(&format!("{g_mm:.1}")).ok_or("going")?;
+            let run = going.mul(&md1);
+            tr.push(format!("Blondel 2r + g = 630 mm → g = {g_mm:.1} mm → snapped going {} U (ε {eps:.2} mm)", going.fmt_frac()));
+            tr.push(format!("run{} = going·({}−1) = {}·{} = {} U = {} (group op)", if shape == StairShape::U { " per flight" } else { "" }, m, going.fmt_frac(), m - 1, run.fmt_frac(), self.unit.fmt_mm(&run)));
+            (going, run, Dim::Zero)
+        };
+        Ok(StairPlan { n, riser, going, run, sweep, k: k1.max(k2), trace: tr })
     }
 
-    pub fn add_stair(&mut self, at: P2, dir: u8, width: Dim, risers: u32) -> Result<usize, String> {
-        let (n, riser, going, run, k, tr) = self.stair_plan(risers)?;
-        if self.space.upgrade(k)? > 0 {
+    pub fn add_stair(&mut self, at: P2, dir: u8, width: Dim, risers: u32, shape: StairShape) -> Result<usize, String> {
+        let p = self.stair_plan(risers, shape, &width)?;
+        if self.space.upgrade(p.k)? > 0 {
             self.embed_all();
         }
-        self.push_log(true, format!("Stair: {n} risers × {} U", riser.fmt_frac()), tr);
+        self.push_log(true, format!("{} stair: {} risers × {} U", shape.name(), p.n, p.riser.fmt_frac()), p.trace);
         let nn = self.space.n();
-        let mut st = Stair { level: self.active_level, at, dir, width, risers: n as u32, riser, going, run };
-        for x in [&mut st.at.x, &mut st.at.y, &mut st.width, &mut st.riser, &mut st.going, &mut st.run] {
+        let mut st = Stair { level: self.active_level, at, dir, width, risers: p.n as u32, riser: p.riser, going: p.going, run: p.run, shape, sweep: p.sweep };
+        for x in [&mut st.at.x, &mut st.at.y, &mut st.width, &mut st.riser, &mut st.going, &mut st.run, &mut st.sweep] {
             x.embed(nn);
         }
         self.stairs.push(st);
@@ -740,7 +944,7 @@ impl Doc {
         }
         self.push_log(true, format!("{} roof over storey {level}", kind.name()), tr);
         let n = self.space.n();
-        let mut r = Roof { kind, level, c, hx, hy, pitch, rise, ridge_x, rafter };
+        let mut r = Roof { kind, level, c, hx, hy, pitch, rise, ridge_x, rafter, glazing: None };
         for x in [&mut r.c.x, &mut r.c.y, &mut r.hx, &mut r.hy, &mut r.pitch, &mut r.rise] {
             x.embed(n);
         }
@@ -798,7 +1002,7 @@ impl Doc {
         let _ = d.add_curve(CurveKind::Circle, P2::new(i(560), i(150)), i(45), i(45), Dim::Zero, Dim::one(), t.clone(), h.clone());
         let _ = d.add_curve(CurveKind::Oval, P2::new(i(60), i(150)), i(36), i(64), Dim::Zero, Dim::one(), Dim::one(), i(3));
         // stair from the hall up to the roof terrace
-        let _ = d.add_stair(P2::new(i(135), i(70)), 1, Dim::frac(15, 2), 0);
+        let _ = d.add_stair(P2::new(i(135), i(70)), 1, Dim::frac(15, 2), 0, StairShape::Straight);
         // first floor: a smaller room on the terrace
         if let Ok(l1) = d.add_level(Dim::int(21)) {
             d.active_level = l1;
@@ -811,9 +1015,20 @@ impl Doc {
         let _ = d.add_roof(RoofKind::Flat, P2::new(i(300), i(150)), i(180), i(90), Dim::one(), 0);
         let _ = d.add_roof(RoofKind::Dome, P2::new(i(560), i(150)), i(45), i(45), Dim::one(), 0);
         let _ = d.add_roof(RoofKind::Gable, P2::new(i(300), i(40)), i(180), i(20), Dim::frac(3, 4), 0);
+        d.section = Some(SectionLine { along_x: true, pos: Dim::int(150), flip: false });
         d.embed_all();
         d
     }
+}
+
+pub struct StairPlan {
+    pub n: u64,
+    pub riser: Dim,
+    pub going: Dim,
+    pub run: Dim,
+    pub sweep: Dim,
+    pub k: u32,
+    pub trace: Vec<String>,
 }
 
 pub fn default_levels() -> Vec<Level> {

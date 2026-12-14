@@ -2,7 +2,8 @@
 
 use crate::model::Doc;
 use crate::smooth::{Dim, Q};
-use crate::view2d::{wall_pieces, wall_quad};
+use crate::joins::{piece_quad, wall_ends};
+use crate::view2d::wall_pieces;
 use std::fmt::Write as _;
 
 pub fn schedule_rows(doc: &Doc) -> Vec<[String; 7]> {
@@ -71,15 +72,27 @@ pub fn schedule_rows(doc: &Doc) -> Vec<[String; 7]> {
             push(el.clone(), "sweep (turns)", &c.sweep);
         }
         push(el.clone(), "thickness", &c.thick);
-        push(el, "height", &c.height);
+        push(el.clone(), "height", &c.height);
+        for o in &c.openings {
+            let oe = format!("{el} · {}", o.name);
+            push(oe.clone(), "at (turns)", &o.a);
+            push(oe.clone(), "span (turns)", &o.span);
+            push(oe.clone(), "sill", &o.sill);
+            push(oe, "head", &o.head);
+        }
     }
     for (i, st) in doc.stairs.iter().enumerate() {
-        let el = format!("Stair {i} [S{}] {} risers", st.level, st.risers);
+        let el = format!("{} stair {i} [S{}] {} risers", st.shape.name(), st.level, st.risers);
         push(el.clone(), "start x", &st.at.x);
         push(el.clone(), "start y", &st.at.y);
         push(el.clone(), "riser", &st.riser);
-        push(el.clone(), "going", &st.going);
-        push(el.clone(), "run", &st.run);
+        if st.shape == crate::model::StairShape::Spiral {
+            push(el.clone(), "walk-line going (×π)", &st.going);
+            push(el.clone(), "sweep (turns)", &st.sweep);
+        } else {
+            push(el.clone(), "going", &st.going);
+            push(el.clone(), "run", &st.run);
+        }
         push(el, "width", &st.width);
     }
     for (i, r) in doc.roofs.iter().enumerate() {
@@ -97,6 +110,14 @@ pub fn schedule_rows(doc: &Doc) -> Vec<[String; 7]> {
                 Some(l) => push(el.clone(), "rafter (exact)", &l),
                 None => push(el.clone(), &format!("rafter² (L = {})", rf.fmt()), &rf.sq),
             }
+        }
+        if let Some(g) = &r.glazing {
+            let what = match r.kind {
+                crate::model::RoofKind::Dome => "oculus radius fraction",
+                crate::model::RoofKind::Flat => "rooflight fraction",
+                _ => "skylight fraction",
+            };
+            push(el.clone(), what, g);
         }
     }
     rows
@@ -132,18 +153,27 @@ pub fn dxf(doc: &Doc) -> String {
             line(s, layer, pts[pts.len() - 1], pts[0]);
         }
     };
-    for wl in &doc.walls {
+    let ends = wall_ends(doc);
+    for (wi, wl) in doc.walls.iter().enumerate() {
         for (a, b, op) in wall_pieces(wl) {
             let layer = format!("S{}_{}", wl.level, if op.is_some() { "OPENINGS" } else { "WALLS" });
-            poly(&mut s, &layer, &wall_quad(wl, a, b), true);
+            poly(&mut s, &layer, &piece_quad(wl, &ends[wi], a, b), true);
         }
     }
     for c in &doc.curves {
         let t = c.thick.to_f64() / 2.0;
         let layer = format!("S{}_WALLS", c.level);
+        for (t0, t1, op) in c.pieces() {
+            let ly = if op.is_some() { format!("S{}_OPENINGS", c.level) } else { layer.clone() };
+            let (o, i) = (c.points_range(t0, t1, t), c.points_range(t0, t1, -t));
+            poly(&mut s, &ly, &o, false);
+            poly(&mut s, &ly, &i, false);
+            if op.is_some() {
+                line(&mut s, &ly, o[0], i[0]);
+                line(&mut s, &ly, *o.last().unwrap(), *i.last().unwrap());
+            }
+        }
         let (o, i) = (c.points(t), c.points(-t));
-        poly(&mut s, &layer, &o, false);
-        poly(&mut s, &layer, &i, false);
         if !c.closed() {
             line(&mut s, &layer, o[0], i[0]);
             line(&mut s, &layer, *o.last().unwrap(), *i.last().unwrap());
@@ -151,13 +181,11 @@ pub fn dxf(doc: &Doc) -> String {
     }
     for st in &doc.stairs {
         let layer = format!("S{}_STAIRS", st.level);
-        let q = st.quad();
-        poly(&mut s, &layer, &q, true);
-        let u = st.dir_v();
-        let g = st.going.to_f64();
-        for k in 1..st.risers.saturating_sub(1) {
-            let o = [u[0] * g * k as f64, u[1] * g * k as f64];
-            line(&mut s, &layer, [q[0][0] + o[0], q[0][1] + o[1]], [q[1][0] + o[0], q[1][1] + o[1]]);
+        for f in st.footprint() {
+            poly(&mut s, &layer, &f, true);
+        }
+        for (tread, _, _) in crate::section::stair_solids(doc, st) {
+            poly(&mut s, &layer, &tread, true);
         }
     }
     for r in &doc.roofs {
@@ -211,6 +239,43 @@ pub fn download(name: &str, mime: &str, content: &str) {
         a.click();
     }
     let _ = web_sys::Url::revoke_object_url(&url);
+}
+
+/// Let the user pick a text file; its contents arrive in `slot` (polled by the app).
+#[cfg(target_arch = "wasm32")]
+pub fn open_text(slot: std::rc::Rc<std::cell::RefCell<Option<String>>>) {
+    use wasm_bindgen::{JsCast, closure::Closure};
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Some(input) = doc.create_element("input").ok().and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
+    input.set_type("file");
+    input.set_accept(".json,application/json");
+    let inp = input.clone();
+    let on_change = Closure::<dyn FnMut()>::new(move || {
+        let Some(file) = inp.files().and_then(|f| f.get(0)) else { return };
+        let Ok(reader) = web_sys::FileReader::new() else { return };
+        let r2 = reader.clone();
+        let slot = slot.clone();
+        let on_load = Closure::<dyn FnMut()>::new(move || {
+            if let Some(s) = r2.result().ok().and_then(|v| v.as_string()) {
+                *slot.borrow_mut() = Some(s);
+            }
+        });
+        reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
+        on_load.forget();
+        let _ = reader.read_as_text(&file);
+    });
+    input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
+    on_change.forget();
+    input.click();
+}
+
+/// Native: read the file "Save project JSON" writes (smoothcad_project.json in the working directory).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_text(slot: std::rc::Rc<std::cell::RefCell<Option<String>>>) {
+    match std::fs::read_to_string("smoothcad_project.json") {
+        Ok(s) => *slot.borrow_mut() = Some(s),
+        Err(e) => log::error!("could not read smoothcad_project.json: {e}"),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -3,7 +3,8 @@
 
 use crate::app::{App, Sel};
 use crate::model::OpeningKind;
-use crate::view2d::{wall_at, wall_pieces, wall_quad};
+use crate::joins::{bbox, piece_quad, wall_ends};
+use crate::view2d::{wall_at, wall_pieces};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2};
 
 pub struct Cam3 {
@@ -85,10 +86,12 @@ fn build(app: &App) -> (Vec<Poly>, Vec<Poly>, Vec<[V3; 2]>) {
             prism(&mut polys, &q, z - 1.0, z + 0.05, Color32::from_rgb(170, 150, 124), true);
         }
     }
+    let ends = wall_ends(doc);
     for (wi, wl) in doc.walls.iter().enumerate() {
         if !visible(app, wl.level) {
             continue;
         }
+        let e = &ends[wi];
         let sel = app.sel == Some(Sel::Wall(wi));
         let base = if sel { SELC } else { WALLC };
         let t = wl.thick.to_f64() / 2.0;
@@ -100,7 +103,7 @@ fn build(app: &App) -> (Vec<Poly>, Vec<Poly>, Vec<[V3; 2]>) {
             [p[0], p[1], z0 + z]
         };
         for (a, b, op) in wall_pieces(wl) {
-            let q = wall_quad(wl, a, b);
+            let q = piece_quad(wl, e, a, b);
             match op {
                 None => prism(&mut polys, &q, z0, z0 + h, base, false),
                 Some(o) => {
@@ -137,11 +140,15 @@ fn build(app: &App) -> (Vec<Poly>, Vec<Poly>, Vec<[V3; 2]>) {
         }
         if wl.is_diag() {
             // a diagonal wall is outlined on its own (the union filter below works on orthogonal boxes)
-            let q = wall_quad(wl, -t, wl.len_f64() + t);
+            let q = piece_quad(wl, e, 0.0, wl.len_f64());
             for i in 0..4 {
                 let (p, r) = (q[i], q[(i + 1) % 4]);
-                for z in [z0, z0 + h] {
-                    lines.push([[p[0], p[1], z], [r[0], r[1], z]]);
+                // the mitred end edges of joined ends are not outlines
+                let joined = (i == 3 && e.j0) || (i == 1 && e.j1);
+                if !joined {
+                    for z in [z0, z0 + h] {
+                        lines.push([[p[0], p[1], z], [r[0], r[1], z]]);
+                    }
                 }
                 lines.push([[p[0], p[1], z0], [p[0], p[1], z0 + h]]);
             }
@@ -155,18 +162,65 @@ fn build(app: &App) -> (Vec<Poly>, Vec<Poly>, Vec<[V3; 2]>) {
         let col = if app.sel == Some(Sel::Curve(ci)) { SELC } else { WALLC };
         let t = c.thick.to_f64() / 2.0;
         let (z0, z1) = (doc.z0(c.level), doc.z0(c.level) + c.height.to_f64());
-        let (o, i) = (c.points(t), c.points(-t));
-        for k in 0..o.len() - 1 {
-            prism(&mut polys, &[o[k], o[k + 1], i[k + 1], i[k]], z0, z1, col, false);
-        }
-        for ring in [&o, &i] {
-            for k in 0..ring.len() - 1 {
-                for z in [z0, z1] {
-                    lines.push([[ring[k][0], ring[k][1], z], [ring[k + 1][0], ring[k + 1][1], z]]);
+        let pieces = c.pieces();
+        let line = |lines: &mut Vec<[V3; 2]>, p: [f64; 2], q: [f64; 2], z: f64| lines.push([[p[0], p[1], z], [q[0], q[1], z]]);
+        for (pi, (t0, t1, op)) in pieces.iter().enumerate() {
+            let (o, i) = (c.points_range(*t0, *t1, t), c.points_range(*t0, *t1, -t));
+            let (za, zb_) = match op {
+                None => (z1, z1),
+                Some(op) => (z0 + op.sill.to_f64(), z0 + op.head.to_f64()),
+            };
+            for k in 0..o.len() - 1 {
+                let q = [o[k], o[k + 1], i[k + 1], i[k]];
+                match op {
+                    None => prism(&mut polys, &q, z0, z1, col, false),
+                    Some(_) => {
+                        if za > z0 {
+                            prism(&mut polys, &q, z0, za, col, false);
+                        }
+                        if zb_ < z1 {
+                            prism(&mut polys, &q, zb_, z1, col, false);
+                        }
+                    }
                 }
             }
+            match op {
+                None => {
+                    for ring in [&o, &i] {
+                        for k in 0..ring.len() - 1 {
+                            line(&mut lines, ring[k], ring[k + 1], z0);
+                            line(&mut lines, ring[k], ring[k + 1], z1);
+                        }
+                    }
+                }
+                Some(op) => {
+                    for ring in [&o, &i] {
+                        for k in 0..ring.len() - 1 {
+                            for z in [z0, za, zb_, z1] {
+                                line(&mut lines, ring[k], ring[k + 1], z);
+                            }
+                        }
+                    }
+                    // jambs
+                    for (p, q) in [(o[0], i[0]), (*o.last().unwrap(), *i.last().unwrap())] {
+                        for z in [za, zb_] {
+                            line(&mut lines, p, q, z);
+                        }
+                        lines.push([[p[0], p[1], za], [p[0], p[1], zb_]]);
+                        lines.push([[q[0], q[1], za], [q[0], q[1], zb_]]);
+                    }
+                    if op.kind == OpeningKind::Window {
+                        let m = c.points_range(*t0, *t1, 0.0);
+                        for k in 0..m.len() - 1 {
+                            polys.push(Poly { pts: vec![[m[k][0], m[k][1], za], [m[k + 1][0], m[k + 1][1], za], [m[k + 1][0], m[k + 1][1], zb_], [m[k][0], m[k][1], zb_]], color: Color32::from_rgba_unmultiplied(120, 180, 240, 110), cull: false, edge: false });
+                        }
+                    }
+                }
+            }
+            let _ = pi;
         }
         if !c.closed() {
+            let (o, i) = (c.points(t), c.points(-t));
             for (p, q) in [(o[0], i[0]), (*o.last().unwrap(), *i.last().unwrap())] {
                 for z in [z0, z1] {
                     lines.push([[p[0], p[1], z], [q[0], q[1], z]]);
@@ -204,14 +258,8 @@ fn build(app: &App) -> (Vec<Poly>, Vec<Poly>, Vec<[V3; 2]>) {
             continue;
         }
         let col = if app.sel == Some(Sel::Stair(si)) { SELC } else { Color32::from_rgb(200, 196, 190) };
-        let q = st.quad();
-        let u = st.dir_v();
-        let (g, r, z0) = (st.going.to_f64(), st.riser.to_f64(), doc.z0(st.level));
-        for k in 0..st.risers.saturating_sub(1) {
-            let (s0, s1) = (g * k as f64, g * (k + 1) as f64);
-            let off = |s: f64, p: [f64; 2]| [p[0] + u[0] * s, p[1] + u[1] * s];
-            let fp = [off(s0, q[0]), off(s0, q[1]), off(s1, q[1]), off(s1, q[0])];
-            prism(&mut polys, &fp, z0, z0 + r * (k + 1) as f64, col, true);
+        for (poly, z0, z1) in crate::section::stair_solids(doc, st) {
+            prism(&mut polys, &poly, z0, z1, col, true);
         }
     }
     for (ri, rf) in doc.roofs.iter().enumerate() {
@@ -243,10 +291,36 @@ fn roof(polys: &mut Vec<Poly>, lines: &mut Vec<[V3; 2]>, rf: &crate::model::Roof
     let rx = rf.ridge_x;
     let p = |u: f64, v: f64, z: f64| -> V3 { if rx { [u, v, z] } else { [v, u, z] } };
     let (u0, u1, v0, v1, cu, cv, hu, hv) = if rx { (x0, x1, y0, y1, cx, cy, hx, hy) } else { (y0, y1, x0, x1, cy, cx, hy, hx) };
-    let _ = (cu, hu);
+    let glass = Color32::from_rgba_unmultiplied(120, 185, 245, 150);
+    let gf = rf.glazing.as_ref().map(|g| g.to_f64());
+    // skylights on a slope rising from the eave line v = ve to the ridge line v = vr (heights ze → zr):
+    // f of the length (u) × f/2 of the short span, centred on the slope, lifted a little off the tiles
+    let skylight = |polys: &mut Vec<Poly>, lines: &mut Vec<[V3; 2]>, ve: f64, vr: f64, ze: f64, zr: f64| {
+        let Some(f) = gf else { return };
+        let (ua, ub) = (cu - f * hu, cu + f * hu);
+        let (ta, tb) = (0.5 - f / 2.0, 0.5 + f / 2.0);
+        let at = |u: f64, t: f64| p(u, ve + (vr - ve) * t, ze + (zr - ze) * t + 0.4);
+        let q = vec![at(ua, ta), at(ub, ta), at(ub, tb), at(ua, tb)];
+        for i in 0..4 {
+            lines.push([q[i], q[(i + 1) % 4]]);
+        }
+        polys.push(Poly { pts: q, color: glass, cull: false, edge: false });
+    };
     match rf.kind {
         RoofKind::Flat => {
             prism(polys, &[[x0, y0], [x1, y0], [x1, y1], [x0, y1]], zb, zb + 1.0, col, true);
+            if let Some(f) = gf {
+                // rooflight: a raised glass box over the central f × f of the plan
+                let r = [[cx - f * hx, cy - f * hy], [cx + f * hx, cy - f * hy], [cx + f * hx, cy + f * hy], [cx - f * hx, cy + f * hy]];
+                prism(polys, &r, zb + 1.0, zb + 4.0, glass, false);
+                for i in 0..4 {
+                    let (a, b) = (r[i], r[(i + 1) % 4]);
+                    for z in [zb + 1.0, zb + 4.0] {
+                        lines.push([[a[0], a[1], z], [b[0], b[1], z]]);
+                    }
+                    lines.push([[a[0], a[1], zb + 1.0], [a[0], a[1], zb + 4.0]]);
+                }
+            }
         }
         RoofKind::Shed => {
             // rises across the short span (v), high side at v1
@@ -255,6 +329,17 @@ fn roof(polys: &mut Vec<Poly>, lines: &mut Vec<[V3; 2]>, rf: &crate::model::Roof
             face(vec![p(u0, v1, zb), p(u1, v1, zb), p(u1, v1, z1), p(u0, v1, z1)]);
             face(vec![p(u0, v0, zb), p(u0, v1, zb), p(u0, v1, z1)]);
             face(vec![p(u1, v0, zb), p(u1, v1, zb), p(u1, v1, z1)]);
+            // one slope: one skylight carrying both shares (f of the length × f of the span)
+            if let Some(f) = gf {
+                let (ua, ub) = (cu - f * hu, cu + f * hu);
+                let (ta, tb) = (0.5 - f / 2.0, 0.5 + f / 2.0);
+                let at = |u: f64, t: f64| p(u, v0 + (v1 - v0) * t, zb + rise * t + 0.4);
+                let q = vec![at(ua, ta), at(ub, ta), at(ub, tb), at(ua, tb)];
+                for i in 0..4 {
+                    lines.push([q[i], q[(i + 1) % 4]]);
+                }
+                polys.push(Poly { pts: q, color: glass, cull: false, edge: false });
+            }
         }
         RoofKind::Gable => {
             let zr = zb + rise;
@@ -262,6 +347,8 @@ fn roof(polys: &mut Vec<Poly>, lines: &mut Vec<[V3; 2]>, rf: &crate::model::Roof
             face(vec![p(u0, v1, zb), p(u1, v1, zb), p(u1, cv, zr), p(u0, cv, zr)]);
             face(vec![p(u0, v0, zb), p(u0, v1, zb), p(u0, cv, zr)]);
             face(vec![p(u1, v0, zb), p(u1, v1, zb), p(u1, cv, zr)]);
+            skylight(polys, lines, v0, cv, zb, zr);
+            skylight(polys, lines, v1, cv, zb, zr);
         }
         RoofKind::Hip => {
             let zr = zb + rise;
@@ -271,18 +358,34 @@ fn roof(polys: &mut Vec<Poly>, lines: &mut Vec<[V3; 2]>, rf: &crate::model::Roof
             face(vec![p(u0, v1, zb), p(u1, v1, zb), p(r1, cv, zr), p(r0, cv, zr)]);
             face(vec![p(u0, v0, zb), p(u0, v1, zb), p(r0, cv, zr)]);
             face(vec![p(u1, v0, zb), p(u1, v1, zb), p(r1, cv, zr)]);
+            skylight(polys, lines, v0, cv, zb, zr);
+            skylight(polys, lines, v1, cv, zb, zr);
         }
         RoofKind::Dome => {
             let (nl, nm) = (10usize, 48usize);
+            // an oculus of plan radius f·(hx, hy) stops the shell at latitude cos φ = f
+            let ptop = gf.map(|f| f.clamp(0.0, 1.0).acos()).unwrap_or(std::f64::consts::FRAC_PI_2);
             let pt = |i: usize, j: usize| -> V3 {
-                let phi = i as f64 / nl as f64 * std::f64::consts::FRAC_PI_2;
+                let phi = i as f64 / nl as f64 * ptop;
                 let th = j as f64 / nm as f64 * std::f64::consts::TAU;
                 [cx + hx * phi.cos() * th.cos(), cy + hy * phi.cos() * th.sin(), zb + rise * phi.sin()]
             };
             for i in 0..nl {
                 for j in 0..nm {
-                    let pts = if i + 1 == nl { vec![pt(i, j), pt(i, j + 1), pt(nl, 0)] } else { vec![pt(i, j), pt(i, j + 1), pt(i + 1, j + 1), pt(i + 1, j)] };
+                    let pts = if i + 1 == nl && gf.is_none() { vec![pt(i, j), pt(i, j + 1), pt(nl, 0)] } else { vec![pt(i, j), pt(i, j + 1), pt(i + 1, j + 1), pt(i + 1, j)] };
                     polys.push(Poly { pts, color: col, cull: false, edge: false });
+                }
+            }
+            if gf.is_some() {
+                // glazed oculus: a shallow glass lens over the opening, with its rim
+                let zt = pt(nl, 0)[2];
+                let rim: Vec<V3> = (0..nm).map(|j| pt(nl, j)).collect();
+                for j in 0..nm {
+                    lines.push([rim[j], rim[(j + 1) % nm]]);
+                }
+                let top = [cx, cy, zt + rise * 0.04];
+                for j in 0..nm {
+                    polys.push(Poly { pts: vec![rim[j], rim[(j + 1) % nm], top], color: glass, cull: false, edge: false });
                 }
             }
             for i in [0, 4, 7] {
@@ -305,15 +408,14 @@ fn roof(polys: &mut Vec<Poly>, lines: &mut Vec<[V3; 2]>, rf: &crate::model::Roof
 fn wall_outlines(app: &App, lines: &mut Vec<[V3; 2]>) {
     const E: f64 = 1e-3;
     let doc = &app.doc;
+    let ends = wall_ends(doc);
     let foot: Vec<([f64; 2], [f64; 2], f64, f64)> = doc
         .walls
         .iter()
-        .filter(|w| !w.is_diag() && visible(app, w.level))
-        .map(|w| {
-            let t = w.thick.to_f64() / 2.0;
-            let q = wall_quad(w, -t, w.len_f64() + t);
-            let lo = [q.iter().map(|p| p[0]).fold(f64::MAX, f64::min), q.iter().map(|p| p[1]).fold(f64::MAX, f64::min)];
-            let hi = [q.iter().map(|p| p[0]).fold(f64::MIN, f64::max), q.iter().map(|p| p[1]).fold(f64::MIN, f64::max)];
+        .enumerate()
+        .filter(|(_, w)| !w.is_diag() && visible(app, w.level))
+        .map(|(wi, w)| {
+            let (lo, hi) = bbox(&piece_quad(w, &ends[wi], 0.0, w.len_f64()));
             let z0 = doc.z0(w.level);
             (lo, hi, z0, z0 + w.height.to_f64())
         })

@@ -1,6 +1,8 @@
 //! Plan view. All model values are exact `Dim`s; f64 is used here only to place pixels.
 
 use crate::app::{App, Sel, Tool};
+#[allow(unused_imports)]
+use crate::model::StairShape;
 use crate::model::{CurveKind, Doc, OpeningKind, P2, RoofKind, Wall};
 use crate::smooth::{self, Dim, Space};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
@@ -149,13 +151,12 @@ fn validate_span_centre(sp: &Space, a: &Dim, b: &Dim, reach: f64, max_den: u64) 
 
 /// Render-only: pieces of a wall along its axis, in local coordinates from `a` (start, end, opening).
 pub fn wall_pieces(w: &Wall) -> Vec<(f64, f64, Option<&crate::model::Opening>)> {
-    let t = w.thick.to_f64() / 2.0;
     let s0 = 0.0;
     let s1 = w.len_f64();
     let mut ops: Vec<_> = w.openings.iter().collect();
     ops.sort_by(|a, b| a.offset.to_f64().total_cmp(&b.offset.to_f64()));
     let mut out = vec![];
-    let mut cur = s0 - t;
+    let mut cur = s0;
     for o in ops {
         let a = s0 + o.offset.to_f64();
         let b = a + o.width.to_f64();
@@ -165,8 +166,8 @@ pub fn wall_pieces(w: &Wall) -> Vec<(f64, f64, Option<&crate::model::Opening>)> 
         out.push((a, b, Some(o)));
         cur = b;
     }
-    if s1 + t > cur {
-        out.push((cur, s1 + t, None));
+    if s1 > cur {
+        out.push((cur, s1, None));
     }
     out
 }
@@ -190,10 +191,10 @@ fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     ((p[0] - a[0] - t * dx).powi(2) + (p[1] - a[1] - t * dy).powi(2)).sqrt()
 }
 
-fn in_quad(p: [f64; 2], q: &[[f64; 2]; 4]) -> bool {
+fn in_quad(p: [f64; 2], q: &[[f64; 2]]) -> bool {
     let mut sign = 0.0;
-    for i in 0..4 {
-        let (a, b) = (q[i], q[(i + 1) % 4]);
+    for i in 0..q.len() {
+        let (a, b) = (q[i], q[(i + 1) % q.len()]);
         let c = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
         if c.abs() < 1e-12 {
             continue;
@@ -233,7 +234,7 @@ fn pick(app: &App, w: [f64; 2]) -> Option<Sel> {
         }
     }
     for (i, st) in app.doc.stairs.iter().enumerate().filter(|(_, s)| s.level == lv) {
-        if in_quad(w, &st.quad()) {
+        if st.footprint().iter().any(|f| in_quad(w, f)) {
             return Some(Sel::Stair(i));
         }
     }
@@ -367,32 +368,43 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         painter.text(rr.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, &r.name, FontId::proportional(13.0), Color32::from_rgb(170, 190, 230));
         painter.text(rr.center() + vec2(0.0, 8.0), Align2::CENTER_CENTER, format!("{} U² · {m2:.2} m² · w:h = {}", area.fmt_frac(), r.w.div(&r.h).fmt_frac()), FontId::monospace(10.0), Color32::from_rgb(130, 150, 190));
     }
+    let heat = app.show_heat;
+    let hcol = |e: Sel| crate::analysis::order_color(crate::analysis::order(&app.doc, e));
     // stairs
     for (si, st) in app.doc.stairs.iter().enumerate().filter(|(_, s)| s.level == lv) {
-        let col = if app.sel == Some(Sel::Stair(si)) { SEL } else { Color32::from_rgb(190, 200, 215) };
-        let q = st.quad();
-        painter.add(Shape::convex_polygon(poly(&q), Color32::from_rgba_unmultiplied(190, 200, 215, 25), Stroke::new(1.2, col)));
-        let u = st.dir_v();
-        let g = st.going.to_f64();
-        for k in 1..st.risers.saturating_sub(1) {
-            let o = [u[0] * g * k as f64, u[1] * g * k as f64];
-            painter.line_segment([s([q[0][0] + o[0], q[0][1] + o[1]]), s([q[1][0] + o[0], q[1][1] + o[1]])], Stroke::new(0.8, col.gamma_multiply(0.8)));
-        }
-        let [x, y] = st.at.f();
-        let r = st.run.to_f64();
-        let (a, b) = (s([x, y]), s([x + u[0] * r, y + u[1] * r]));
-        painter.arrow(a, b - a, Stroke::new(1.2, col));
-        painter.text(a, Align2::CENTER_TOP, format!("UP {}×{}", st.risers, st.riser.fmt_frac()), FontId::monospace(10.0), col);
+        let col = if app.sel == Some(Sel::Stair(si)) { SEL } else if heat { hcol(Sel::Stair(si)) } else { Color32::from_rgb(190, 200, 215) };
+        draw_stair(&painter, &s, st, col);
     }
-    // walls
+    // walls: fills first, then the outline of their union (orthogonal) or their own edges (diagonal)
+    let ends = crate::joins::wall_ends(&app.doc);
+    let mut rects = vec![];
     for (wi, w) in app.doc.walls.iter().enumerate().filter(|(_, w)| w.level == lv) {
         let selected = app.sel == Some(Sel::Wall(wi));
+        let fill = if heat { hcol(Sel::Wall(wi)) } else { WALL };
         let t = w.thick.to_f64() / 2.0;
+        let l = w.len_f64();
+        let e = &ends[wi];
         for (a, b, op) in wall_pieces(w) {
-            let q = wall_quad(w, a, b);
+            let q = crate::joins::piece_quad(w, e, a, b);
             match op {
                 None => {
-                    painter.add(Shape::convex_polygon(poly(&q), WALL, Stroke::new(1.0, if selected { SEL } else { WALL_EDGE })));
+                    painter.add(Shape::convex_polygon(poly(&q), fill, Stroke::NONE));
+                    if w.is_diag() {
+                        let st = Stroke::new(1.0, WALL_EDGE);
+                        painter.line_segment([s(q[0]), s(q[1])], st);
+                        painter.line_segment([s(q[2]), s(q[3])], st);
+                        if !(a <= 1e-9 && e.j0) {
+                            painter.line_segment([s(q[3]), s(q[0])], st);
+                        }
+                        if !(b >= l - 1e-9 && e.j1) {
+                            painter.line_segment([s(q[1]), s(q[2])], st);
+                        }
+                    } else {
+                        rects.push(crate::joins::bbox(&q));
+                    }
+                    if selected {
+                        painter.add(Shape::closed_line(poly(&q), Stroke::new(1.5, SEL)));
+                    }
                 }
                 Some(o) if o.kind == OpeningKind::Window => {
                     painter.add(Shape::closed_line(poly(&q), Stroke::new(1.0, Color32::from_rgb(150, 200, 255))));
@@ -419,20 +431,54 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             dim_line(&painter, app, rect, w);
         }
     }
+    for (p, q) in crate::joins::union_edges(&rects) {
+        painter.line_segment([s(p), s(q)], Stroke::new(1.0, WALL_EDGE));
+    }
     // curved walls
     for (ci, c) in app.doc.curves.iter().enumerate().filter(|(_, c)| c.level == lv) {
         let selected = app.sel == Some(Sel::Curve(ci));
+        let fill = if heat { hcol(Sel::Curve(ci)) } else { WALL };
         let t = c.thick.to_f64() / 2.0;
-        let (outer, inner) = (c.points(t), c.points(-t));
-        for k in 0..outer.len() - 1 {
-            painter.add(Shape::convex_polygon(poly(&[outer[k], outer[k + 1], inner[k + 1], inner[k]]), WALL, Stroke::NONE));
-        }
         let edge = Stroke::new(1.0, if selected { SEL } else { WALL_EDGE });
-        painter.add(Shape::line(poly(&outer), edge));
-        painter.add(Shape::line(poly(&inner), edge));
-        if !c.closed() {
-            painter.line_segment([s(outer[0]), s(inner[0])], edge);
-            painter.line_segment([s(*outer.last().unwrap()), s(*inner.last().unwrap())], edge);
+        let pieces = c.pieces();
+        for (k, (t0, t1, op)) in pieces.iter().enumerate() {
+            let (outer, inner) = (c.points_range(*t0, *t1, t), c.points_range(*t0, *t1, -t));
+            match op {
+                None => {
+                    for k in 0..outer.len() - 1 {
+                        painter.add(Shape::convex_polygon(poly(&[outer[k], outer[k + 1], inner[k + 1], inner[k]]), fill, Stroke::NONE));
+                    }
+                    painter.add(Shape::line(poly(&outer), edge));
+                    painter.add(Shape::line(poly(&inner), edge));
+                    let first = k == 0 && !c.closed();
+                    let last = k + 1 == pieces.len() && !c.closed();
+                    let after_open = k > 0 && pieces[k - 1].2.is_some() || (c.closed() && k == 0 && pieces.last().is_some_and(|p| p.2.is_some()));
+                    let before_open = pieces.get(k + 1).is_some_and(|p| p.2.is_some()) || (c.closed() && k + 1 == pieces.len() && pieces[0].2.is_some());
+                    if first || after_open {
+                        painter.line_segment([s(outer[0]), s(inner[0])], edge);
+                    }
+                    if last || before_open {
+                        painter.line_segment([s(*outer.last().unwrap()), s(*inner.last().unwrap())], edge);
+                    }
+                }
+                Some(o) => {
+                    let (p0, p1) = (c.at(*t0, 0.0), c.at(*t1, 0.0));
+                    if o.kind == OpeningKind::Window {
+                        let wc = Color32::from_rgb(150, 200, 255);
+                        painter.line_segment([s(c.at(*t0, t)), s(c.at(*t1, t))], Stroke::new(1.0, wc));
+                        painter.line_segment([s(c.at(*t0, -t)), s(c.at(*t1, -t))], Stroke::new(1.0, wc));
+                        painter.line_segment([s(p0), s(p1)], Stroke::new(1.5, wc));
+                    } else {
+                        let dc = Color32::from_rgb(240, 200, 120);
+                        let wdt = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2)).sqrt();
+                        let h = c.at(*t0, -t);
+                        let ctr = c.c.f();
+                        let inw = [ctr[0] - h[0], ctr[1] - h[1]];
+                        let il = (inw[0] * inw[0] + inw[1] * inw[1]).sqrt().max(1e-9);
+                        painter.line_segment([s(h), s([h[0] + inw[0] / il * wdt, h[1] + inw[1] / il * wdt])], Stroke::new(1.5, dc));
+                    }
+                }
+            }
         }
         if selected {
             let cc = s(c.c.f());
@@ -448,24 +494,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     // columns
     for (ci, c) in app.doc.columns.iter().enumerate().filter(|(_, c)| c.level == lv) {
         let r = (c.diameter.to_f64() / 2.0 * cam.scale) as f32;
-        let col = if app.sel == Some(Sel::Column(ci)) { SEL } else { WALL };
+        let col = if app.sel == Some(Sel::Column(ci)) { SEL } else if heat { hcol(Sel::Column(ci)) } else { WALL };
         painter.circle_filled(s(c.at.f()), r.max(2.0), col);
         painter.circle_stroke(s(c.at.f()), r.max(2.0), Stroke::new(1.0, WALL_EDGE));
     }
     // roofs over this storey (dashed, plan convention for elements above the cut)
     for (ri, r) in app.doc.roofs.iter().enumerate().filter(|(_, r)| r.level == lv) {
-        let col = if app.sel == Some(Sel::Roof(ri)) { SEL } else { ROOF };
+        let col = if app.sel == Some(Sel::Roof(ri)) { SEL } else if heat { hcol(Sel::Roof(ri)) } else { ROOF };
         let st = Stroke::new(1.2, col);
         let (lo, hi) = roof_rect(r);
         let [cx, cy] = r.c.f();
         let (hx, hy) = (r.hx.to_f64(), r.hy.to_f64());
         let corners = [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]];
         let dashed = |pts: Vec<[f64; 2]>| Shape::dashed_line(&pts.into_iter().map(s).collect::<Vec<_>>(), st, 6.0, 4.0);
+        let ell = |k: f64, kx: f64| (0..=64).map(|i| { let a = i as f64 / 64.0 * std::f64::consts::TAU; [cx + k * kx * hx * a.cos(), cy + k * hy * a.sin()] }).collect::<Vec<_>>();
         if r.kind == RoofKind::Dome {
-            let ell = |k: f64| (0..=64).map(|i| { let a = i as f64 / 64.0 * std::f64::consts::TAU; [cx + k * hx * a.cos(), cy + k * hy * a.sin()] }).collect::<Vec<_>>();
-            painter.extend(dashed(ell(1.0)));
+            painter.extend(dashed(ell(1.0, 1.0)));
             for k in [0.45, 0.8] {
-                painter.add(Shape::line(ell(k).into_iter().map(s).collect(), Stroke::new(0.6, col.gamma_multiply(0.6))));
+                painter.add(Shape::line(ell(k, 1.0).into_iter().map(s).collect(), Stroke::new(0.6, col.gamma_multiply(0.6))));
             }
         } else {
             let mut c4 = corners.to_vec();
@@ -492,7 +538,79 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             }
             _ => {}
         }
+        if let Some(g) = &r.glazing {
+            let f = g.to_f64();
+            let gs = Stroke::new(1.2, Color32::from_rgb(150, 200, 255));
+            match r.kind {
+                RoofKind::Dome => {
+                    painter.add(Shape::closed_line(ell(f, 1.0).into_iter().map(s).collect(), gs));
+                }
+                RoofKind::Flat => {
+                    painter.add(Shape::closed_line(poly(&[[cx - f * hx, cy - f * hy], [cx + f * hx, cy - f * hy], [cx + f * hx, cy + f * hy], [cx - f * hx, cy + f * hy]]), gs));
+                }
+                _ => {
+                    // a skylight on each slope: f of the length × f/2 of the short span, centred on the slope
+                    // (two of them glaze exactly f² of the plan, as the area schedule states)
+                    let (bu, bv) = if r.ridge_x { (hx * f, hy * f / 2.0) } else { (hx * f / 2.0, hy * f) };
+                    for sgn in [-1.0, 1.0] {
+                        let (mx, my) = if r.ridge_x { (cx, cy + sgn * hy / 2.0) } else { (cx + sgn * hx / 2.0, cy) };
+                        painter.add(Shape::closed_line(poly(&[[mx - bu, my - bv], [mx + bu, my - bv], [mx + bu, my + bv], [mx - bu, my + bv]]), gs));
+                    }
+                }
+            }
+        }
         if app.sel == Some(Sel::Roof(ri)) { painter.text(s([cx, cy]) + vec2(0.0, 12.0), Align2::CENTER_TOP, format!("{} roof{}", r.kind.name(), if r.kind == RoofKind::Flat { String::new() } else { format!(" · pitch {} · rise {} U", r.pitch.fmt_frac(), r.rise.fmt_frac()) }), FontId::monospace(10.0), col); }
+    }
+    // section line
+    if let Some(sl) = &app.doc.section {
+        let v = sl.pos.to_f64();
+        let (a, b) = if sl.along_x { ([-doc_w * 0.03, v], [doc_w * 1.03, v]) } else { ([v, -doc_d * 0.03], [v, doc_d * 1.03]) };
+        let sc = Color32::from_rgb(230, 90, 160);
+        painter.extend(Shape::dashed_line(&[s(a), s(b)], Stroke::new(1.5, sc), 14.0, 4.0));
+        let d = if sl.flip { -1.0 } else { 1.0 };
+        let arrow = if sl.along_x { [0.0, d * 18.0 / cam.scale] } else { [d * 18.0 / cam.scale, 0.0] };
+        for p in [a, b] {
+            painter.arrow(s(p), s([p[0] + arrow[0], p[1] + arrow[1]]) - s(p), Stroke::new(2.0, sc));
+            painter.text(s(p), Align2::CENTER_CENTER, "A", FontId::proportional(13.0), sc);
+        }
+    }
+    // integer setting-out grid (§6.3): the finest grid 1/d U (d | M) with at least 10 px spacing
+    if app.show_grid {
+        let m = app.doc.lcm_m();
+        let divs = divisors(&m, 200_000);
+        if let Some(&dd) = divs.iter().filter(|d| cam.scale / **d as f64 >= 10.0).max() {
+            let g = 1.0 / dd as f64;
+            let gc = Color32::from_rgba_unmultiplied(120, 220, 160, 26);
+            let (x0, x1) = (cam.w(rect, rect.left_top())[0].max(0.0), cam.w(rect, rect.right_bottom())[0].min(doc_w));
+            let (y0, y1) = (cam.w(rect, rect.left_bottom())[1].max(0.0), cam.w(rect, rect.right_top())[1].min(doc_d));
+            if (x1 - x0) / g < 600.0 && (y1 - y0) / g < 600.0 {
+                let mut x = (x0 / g).ceil() * g;
+                while x <= x1 {
+                    painter.line_segment([s([x, y0]), s([x, y1])], Stroke::new(0.5, gc));
+                    x += g;
+                }
+                let mut y = (y0 / g).ceil() * g;
+                while y <= y1 {
+                    painter.line_segment([s([x0, y]), s([x1, y])], Stroke::new(0.5, gc));
+                    y += g;
+                }
+            }
+            let step = Dim::frac(1, dd);
+            painter.text(rect.right_bottom() + vec2(-10.0, -10.0), Align2::RIGHT_BOTTOM, format!("setting-out grid 1/{dd} U = {} · M = {} (×M → integers)", app.doc.unit.fmt_mm(&step), m.fmt_frac()), FontId::monospace(10.0), Color32::from_rgb(120, 220, 160));
+        }
+    }
+    if heat {
+        let mut y = rect.top() + 10.0;
+        painter.text(pos2(rect.left() + 10.0, y), Align2::LEFT_TOP, "smoothness order (largest prime needed):", FontId::proportional(11.0), Color32::LIGHT_GRAY);
+        for (o, l) in [(3, "≤ 3"), (5, "5"), (7, "7"), (11, "11"), (13, "13"), (17, "> 13")] {
+            y += 15.0;
+            painter.rect_filled(Rect::from_min_size(pos2(rect.left() + 12.0, y + 2.0), vec2(10.0, 10.0)), 2.0, crate::analysis::order_color(o));
+            painter.text(pos2(rect.left() + 28.0, y), Align2::LEFT_TOP, l, FontId::monospace(11.0), Color32::LIGHT_GRAY);
+        }
+    }
+    // proportion lens
+    if app.tool == Tool::Lens {
+        draw_lens(&painter, app, &s);
     }
     // scale bar
     {
@@ -509,7 +627,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     };
     let wpos = app.cam2.w(rect, hp);
     let sn = snap(app, wpos);
+    if let Some(txt) = app.typed_submit.take() {
+        handle_typed(app, &txt, &sn, wpos);
+    }
     let s = |p: [f64; 2]| app.cam2.s(rect, p);
+    let srect2 = |a: [f64; 2], b: [f64; 2]| Rect::from_two_pos(s(a), s(b));
     // crosshair & dynamic multiplicative grid ticks
     let sp = s(sn.f);
     painter.line_segment([pos2(rect.left(), sp.y), pos2(rect.right(), sp.y)], Stroke::new(0.5, Color32::from_white_alpha(28)));
@@ -530,10 +652,102 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     let height = app.st.height.clone();
     app.status = format!("snap: x {} ({}), y {} ({}) · grid denominators ≤ {}", sn.p.x.fmt_frac(), sn.kind[0], sn.p.y.fmt_frac(), sn.kind[1], max_den(app));
 
+    if app.pending.is_some() && !matches!(app.tool, Tool::Select | Tool::Lens | Tool::Measure | Tool::Section) {
+        app.status.push_str(" · type a value (e.g. 45, 3 trakt, 1500 mm) for an exact size");
+    }
+
     match app.tool {
         Tool::Select => {
-            if clicked {
+            let hs = handles(app);
+            for (_, p) in &hs {
+                painter.rect_filled(Rect::from_center_size(s(*p), vec2(8.0, 8.0)), 1.0, SEL);
+            }
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(hp);
+                let pw = app.cam2.w(rect, press);
+                let psn = snap(app, pw);
+                let kind = hs.iter().find(|(_, p)| s(*p).distance(press) <= 7.0).map(|h| h.0).or_else(|| {
+                    pick(app, pw).map(|e| {
+                        app.sel = Some(e);
+                        DragKind::Move(e)
+                    })
+                });
+                if let Some(kind) = kind {
+                    app.drag = Some(DragState { kind, base: app.doc.clone(), start: psn.p });
+                }
+            }
+            if let Some(ds) = app.drag.clone() {
+                let stopped = resp.drag_stopped();
+                if resp.dragged_by(egui::PointerButton::Primary) || stopped {
+                    match drag_preview(app, &ds, &sn, wpos, md) {
+                        Ok(doc) => {
+                            let what = match ds.kind {
+                                DragKind::Move(e) => format!("move {e:?}: Δ = ({}, {}) U", crate::edit::Shift::between(&pv, &ds.start.x, &sn.p.x).map(|v| v.fmt()).unwrap_or_default(), crate::edit::Shift::between(&pv, &ds.start.y, &sn.p.y).map(|v| v.fmt()).unwrap_or_default()),
+                                DragKind::WallEnd(i, _) => format!("wall {i}: L = {} U", doc.walls[i].fmt_len()),
+                                DragKind::CurveR(i, _) => format!("curve {i}: r = {} × {} U", doc.curves[i].rx.fmt_frac(), doc.curves[i].ry.fmt_frac()),
+                                DragKind::ArcEnd(i, _) => format!("arc {i}: {} + {} turn", doc.curves[i].a0.fmt_frac(), doc.curves[i].sweep.fmt_frac()),
+                            };
+                            app.status = format!("{what} · every coordinate checked by the engine · release to apply");
+                            if stopped {
+                                app.drag_commit = Some(doc);
+                                app.drag = None;
+                            } else {
+                                app.drag_view = Some(doc);
+                            }
+                        }
+                        Err(e) => {
+                            app.status = format!("✖ {e} (release cancels)");
+                            painter.circle_stroke(sp, 10.0, Stroke::new(2.0, BAD));
+                            if stopped {
+                                app.drag = None;
+                            }
+                        }
+                    }
+                }
+            } else if clicked {
                 app.sel = pick(app, wpos);
+            }
+        }
+        Tool::Lens => {
+            if clicked {
+                if let Some(e) = pick(app, wpos) {
+                    if crate::analysis::primary(&app.doc, e).is_none() {
+                        app.status = "✖ this element has no exact characteristic length".into();
+                    } else {
+                        app.lens = match app.lens {
+                            (Some(a), None) if a != e => (Some(a), Some(e)),
+                            _ => (Some(e), None),
+                        };
+                    }
+                }
+            }
+            if app.status.starts_with("snap") {
+                app.status = match app.lens {
+                    (None, _) => "proportion lens: click an element (A)".into(),
+                    (Some(_), None) => "proportion lens: every label shows its ratio to A · click a second element (B)".into(),
+                    (Some(_), Some(_)) => "proportion lens: A:B and every other pair with the same ratio (dashed) · click to start again".into(),
+                };
+            }
+        }
+        Tool::Section => {
+            if let Some(a) = app.pending.clone() {
+                let d = [sn.f[0] - a.x.to_f64(), sn.f[1] - a.y.to_f64()];
+                let along_x = d[0].abs() >= d[1].abs();
+                let (p0, p1) = if along_x { (a.f(), [sn.f[0], a.y.to_f64()]) } else { (a.f(), [a.x.to_f64(), sn.f[1]]) };
+                painter.arrow(s(p0), s(p1) - s(p0), Stroke::new(2.0, Color32::from_rgb(230, 90, 160)));
+                app.status = "section: the view looks to the left of the drawn direction · click to place".into();
+                if clicked {
+                    let flip = if along_x { d[0] < 0.0 } else { d[1] > 0.0 };
+                    app.checkpoint();
+                    app.doc.section = Some(crate::model::SectionLine { along_x, pos: if along_x { a.y.clone() } else { a.x.clone() }, flip });
+                    app.cam_sec.fit = true;
+                    app.pending = None;
+                    if app.view != crate::app::ViewMode::Section {
+                        app.view = crate::app::ViewMode::SplitSection;
+                    }
+                }
+            } else if clicked {
+                app.pending = Some(sn.p.clone());
             }
         }
         Tool::Wall => {
@@ -660,7 +874,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             if let Some(i) = cands.windows(2).position(|w| w[0].to_f64() <= u && u < w[1].to_f64()) {
                 let (c0, c1) = (cands[i].clone(), cands[i + 1].clone());
                 let (f0, f1) = (c0.to_f64(), c1.to_f64());
-                let r = if v { srect([f0, 0.0], [f1, doc_d]) } else { srect([0.0, f0], [doc_w, f1]) };
+                let r = if v { srect2([f0, 0.0], [f1, doc_d]) } else { srect2([0.0, f0], [doc_w, f1]) };
                 painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(60, 170, 190, 30));
                 let n = app.st.divide_n;
                 let span = (f1 - f0) / n as f64;
@@ -679,7 +893,34 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         }
         Tool::Opening => {
             let tol = 8.0 / app.cam2.scale;
-            if let Some(wi) = nearest_wall(&app.doc, wpos, tol) {
+            let near_curve = app.doc.curves.iter().enumerate().filter(|(_, c)| c.level == lv).find_map(|(ci, c)| {
+                let [cx, cy] = c.c.f();
+                let t = ((wpos[1] - cy) / c.ry.to_f64()).atan2((wpos[0] - cx) / c.rx.to_f64()).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+                let p = c.at(t, 0.0);
+                (((p[0] - wpos[0]).powi(2) + (p[1] - wpos[1]).powi(2)).sqrt() <= tol + c.thick.to_f64() / 2.0).then_some((ci, t))
+            });
+            if nearest_wall(&app.doc, wpos, tol).is_none() && let Some((ci, t)) = near_curve {
+                let c = app.doc.curves[ci].clone();
+                // prefer simple angles: the smallest denominator within ~6 px along the wall
+                let circ = std::f64::consts::TAU * c.rx.to_f64().max(c.ry.to_f64());
+                let (a, af) = app.doc.space.snap_simplest(t, 360, 6.0 / app.cam2.scale / circ);
+                let (a, af) = if af >= 1.0 - 1e-9 { (Dim::Zero, 0.0) } else { (a, af) };
+                if let Some(item) = app.doc.catalog.get(app.st.catalog_idx).cloned()
+                    && let Some((w, _)) = app.doc.snap_mm(&item.width_mm)
+                    && let Some(span) = app.doc.curve_spans_for(&c, af, w.to_f64()).into_iter().next()
+                {
+                    let pts = c.points_range(af, af + span.to_f64(), 0.0);
+                    painter.add(Shape::line(pts.iter().map(|p| s(*p)).collect(), Stroke::new(((c.thick.to_f64() * app.cam2.scale) as f32).max(3.0), OK.gamma_multiply(0.7))));
+                    app.status = format!("{} in a curved wall: from {} turn, span {} turn (chord ≈ {} mm wide) · click to place", item.name, a.fmt_frac(), span.fmt_frac(), item.width_mm);
+                    if clicked {
+                        app.checkpoint();
+                        if let Err(e) = app.doc.add_curve_opening(ci, &a, &item) {
+                            app.status = format!("✖ {e}");
+                            app.undo.pop();
+                        }
+                    }
+                }
+            } else if let Some(wi) = nearest_wall(&app.doc, wpos, tol) {
                 let w = app.doc.walls[wi].clone();
                 let item = app.doc.catalog.get(app.st.catalog_idx).cloned();
                 if let (Some(item), Some((ow, err))) = (item.clone(), item.as_ref().and_then(|it| app.doc.snap_mm(&it.width_mm))) {
@@ -794,16 +1035,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             if let Some(a) = app.pending.clone() {
                 let d = [sn.f[0] - a.x.to_f64(), sn.f[1] - a.y.to_f64()];
                 let dir = if d[0].abs() >= d[1].abs() { if d[0] >= 0.0 { 0 } else { 2 } } else if d[1] >= 0.0 { 1 } else { 3 };
-                match app.doc.stair_plan(app.st.stair_risers) {
-                    Ok((n, riser, going, run, _, _)) => {
-                        let st = crate::model::Stair { level: lv, at: a.clone(), dir, width: app.st.stair_w.clone(), risers: n as u32, riser: riser.clone(), going: going.clone(), run: run.clone() };
-                        painter.add(Shape::closed_line(st.quad().iter().map(|p| s(*p)).collect(), Stroke::new(1.5, OK)));
-                        let label = format!("{n} risers × {} U ({:.0} mm) · going {} U · run {} U = {}", riser.fmt_frac(), riser.to_f64() * app.doc.unit.unit_m_f64() * 1000.0, going.fmt_frac(), run.fmt_frac(), app.doc.unit.fmt_mm(&run));
+                let shape = app.st.stair_shape;
+                match app.doc.stair_plan(app.st.stair_risers, shape, &app.st.stair_w) {
+                    Ok(pl) => {
+                        let st = crate::model::Stair { level: lv, at: a.clone(), dir, width: app.st.stair_w.clone(), risers: pl.n as u32, riser: pl.riser.clone(), going: pl.going.clone(), run: pl.run.clone(), shape, sweep: pl.sweep.clone() };
+                        draw_stair(&painter, &s, &st, OK);
+                        let um = app.doc.unit.unit_m_f64() * 1000.0;
+                        let label = match shape {
+                            crate::model::StairShape::Spiral => format!("spiral: {} risers × {} U ({:.0} mm) · turn {} · walk-line going π·{} U", pl.n, pl.riser.fmt_frac(), pl.riser.to_f64() * um, pl.sweep.fmt_frac(), pl.going.fmt_frac()),
+                            _ => format!("{} risers × {} U ({:.0} mm) · going {} U · run {} U = {}", pl.n, pl.riser.fmt_frac(), pl.riser.to_f64() * um, pl.going.fmt_frac(), pl.run.fmt_frac(), app.doc.unit.fmt_mm(&pl.run)),
+                        };
                         painter.text(sp + vec2(10.0, 8.0), Align2::LEFT_TOP, &label, FontId::monospace(12.0), Color32::WHITE);
-                        app.status = format!("{label} · direction follows the cursor · click to place");
+                        app.status = format!("{label} · direction follows the cursor · click to place (or type the number of risers)");
                         if clicked {
                             app.checkpoint();
-                            if let Err(e) = app.doc.add_stair(a, dir, app.st.stair_w.clone(), app.st.stair_risers) {
+                            if let Err(e) = app.doc.add_stair(a, dir, app.st.stair_w.clone(), app.st.stair_risers, shape) {
                                 app.status = format!("✖ {e}");
                             }
                             app.pending = None;
@@ -965,4 +1211,343 @@ fn snap_turn(sp: &Space, v: [f64; 2], max_den: u64) -> (Dim, f64) {
     let t = v[1].atan2(v[0]).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
     let (d, f) = sp.snap_cursor(t, max_den);
     if f >= 1.0 - 1e-9 { (Dim::Zero, 0.0) } else { (d, f) }
+}
+
+fn draw_stair(painter: &egui::Painter, s: &dyn Fn([f64; 2]) -> Pos2, st: &crate::model::Stair, col: Color32) {
+    use crate::model::StairShape;
+    let fill = Color32::from_rgba_unmultiplied(190, 200, 215, 25);
+    let tread = Stroke::new(0.8, col.gamma_multiply(0.8));
+    let g = st.going.to_f64();
+    let u = st.dir_v();
+    let off = |p: [f64; 2], d: f64| [p[0] + u[0] * d, p[1] + u[1] * d];
+    let label = format!("UP {}×{}", st.risers, st.riser.fmt_frac());
+    match st.shape {
+        StairShape::Straight => {
+            let q = st.quad();
+            painter.add(Shape::convex_polygon(q.iter().map(|p| s(*p)).collect(), fill, Stroke::new(1.2, col)));
+            for k in 1..st.risers.saturating_sub(1) {
+                painter.line_segment([s(off(q[0], g * k as f64)), s(off(q[1], g * k as f64))], tread);
+            }
+            let [x, y] = st.at.f();
+            let r = st.run.to_f64();
+            let (a, b) = (s([x, y]), s([x + u[0] * r, y + u[1] * r]));
+            painter.arrow(a, b - a, Stroke::new(1.2, col));
+            painter.text(a, Align2::CENTER_TOP, label, FontId::monospace(10.0), col);
+        }
+        StairShape::U => {
+            let (f1, f2, landing) = st.u_parts();
+            for q in [&f1, &f2, &landing] {
+                painter.add(Shape::convex_polygon(q.iter().map(|p| s(*p)).collect(), fill, Stroke::new(1.2, col)));
+            }
+            let m = st.risers / 2;
+            for k in 1..m.saturating_sub(1) {
+                for q in [&f1, &f2] {
+                    painter.line_segment([s(off(q[0], g * k as f64)), s(off(q[1], g * k as f64))], tread);
+                }
+            }
+            let mid = |q: &[[f64; 2]; 4], a: usize, b: usize| [(q[a][0] + q[b][0]) / 2.0, (q[a][1] + q[b][1]) / 2.0];
+            let path = [mid(&f1, 0, 1), mid(&f1, 2, 3), mid(&landing, 0, 3), mid(&f2, 2, 3), mid(&f2, 0, 1)];
+            painter.add(Shape::line(path[..4].iter().map(|p| s(*p)).collect(), Stroke::new(1.2, col)));
+            painter.arrow(s(path[3]), s(path[4]) - s(path[3]), Stroke::new(1.2, col));
+            painter.text(s(path[0]), Align2::CENTER_TOP, label, FontId::monospace(10.0), col);
+        }
+        StairShape::Spiral => {
+            let [cx, cy] = st.centre();
+            let r = st.width.to_f64();
+            let circle: Vec<Pos2> = (0..=64).map(|k| { let a = k as f64 / 64.0 * std::f64::consts::TAU; s([cx + r * a.cos(), cy + r * a.sin()]) }).collect();
+            painter.add(Shape::line(circle, Stroke::new(1.2, col)));
+            for k in 0..st.risers.saturating_sub(1) {
+                let w = st.wedge(k);
+                painter.line_segment([s(w[0]), s(w[1])], tread);
+            }
+            let core: Vec<Pos2> = (0..=24).map(|k| { let a = k as f64 / 24.0 * std::f64::consts::TAU; s([cx + r * 0.18 * a.cos(), cy + r * 0.18 * a.sin()]) }).collect();
+            painter.add(Shape::line(core, Stroke::new(1.0, col)));
+            let a0 = st.start_angle();
+            let sw = st.sweep.to_f64() * std::f64::consts::TAU;
+            let walk: Vec<Pos2> = (0..=32).map(|k| { let a = a0 + sw * k as f64 / 32.0; s([cx + r * 0.6 * a.cos(), cy + r * 0.6 * a.sin()]) }).collect();
+            let n = walk.len();
+            painter.add(Shape::line(walk[..n - 1].to_vec(), Stroke::new(1.2, col)));
+            painter.arrow(walk[n - 2], walk[n - 1] - walk[n - 2], Stroke::new(1.2, col));
+            painter.text(s([cx, cy]), Align2::CENTER_CENTER, label, FontId::monospace(10.0), col);
+        }
+    }
+}
+
+/// Divisors of an integer M ∈ D_k (all exponents ≥ 0), up to `cap`.
+fn divisors(m: &Dim, cap: u64) -> Vec<u64> {
+    let mut out = vec![1u64];
+    for (i, &e) in m.exps().iter().enumerate() {
+        let p = crate::smooth::PRIMES[i] as u64;
+        let mut next = vec![];
+        for &d in &out {
+            let mut v = d;
+            for _ in 0..=e.max(0) {
+                if v > cap {
+                    break;
+                }
+                next.push(v);
+                v *= p;
+            }
+        }
+        out = next;
+    }
+    out
+}
+
+fn draw_lens(painter: &egui::Painter, app: &App, s: &dyn Fn([f64; 2]) -> Pos2) {
+    use crate::analysis::{center, primary, ratio, same_ratio_pairs};
+    let doc = &app.doc;
+    let (ca, cb) = (Color32::from_rgb(90, 220, 240), Color32::from_rgb(240, 110, 220));
+    let mark = |e: Sel, c: Color32| {
+        if let Some(p) = center(doc, e) {
+            painter.circle_stroke(s(p), 9.0, Stroke::new(2.0, c));
+        }
+    };
+    let Some(a) = app.lens.0 else { return };
+    mark(a, ca);
+    match app.lens.1 {
+        None => {
+            // ratio of every other element of the storey to A
+            for e in crate::analysis::elems(doc, Some(doc.active_level)) {
+                if e == a {
+                    continue;
+                }
+                if let (Some(r), Some(p)) = (ratio(doc, e, a), center(doc, e)) {
+                    painter.text(s(p) + vec2(0.0, 10.0), Align2::CENTER_TOP, format!("{}·A", r.fmt_frac()), FontId::monospace(10.0), ca);
+                }
+            }
+        }
+        Some(b) => {
+            mark(b, cb);
+            let Some(r) = ratio(doc, a, b) else { return };
+            for (x, y) in same_ratio_pairs(doc, doc.active_level, &r) {
+                if (x, y) == (a, b) {
+                    continue;
+                }
+                if let (Some(p), Some(q)) = (center(doc, x), center(doc, y)) {
+                    painter.extend(Shape::dashed_line(&[s(p), s(q)], Stroke::new(1.2, Color32::from_rgb(240, 200, 90)), 5.0, 4.0));
+                    painter.circle_stroke(s(p), 6.0, Stroke::new(1.5, Color32::from_rgb(240, 200, 90)));
+                }
+            }
+            if let (Some(p), Some(q)) = (center(doc, a), center(doc, b)) {
+                painter.line_segment([s(p), s(q)], Stroke::new(2.0, cb));
+                let (na, nb) = (primary(doc, a).map(|x| x.0).unwrap_or(""), primary(doc, b).map(|x| x.0).unwrap_or(""));
+                painter.text(s(p).lerp(s(q), 0.5) + vec2(0.0, -8.0), Align2::CENTER_BOTTOM, format!("A {na} : B {nb} = {} = {}", r.fmt_frac(), r.fmt_factors()), FontId::monospace(12.0), Color32::WHITE);
+            }
+        }
+    }
+}
+
+/// Wall direction from the cursor delta: None = an axis, Some((q, p)) = a smooth slope.
+fn wall_direction(k: u32, delta: [f64; 2]) -> Option<(u64, u64)> {
+    let ang = delta[1].abs().atan2(delta[0].abs());
+    let mut best: (f64, Option<(u64, u64)>) = (ang.min(std::f64::consts::FRAC_PI_2 - ang), None);
+    for (q, p) in wall_slopes(k) {
+        let e = ((p as f64).atan2(q as f64) - ang).abs();
+        if e < best.0 - 0.01 {
+            best = (e, Some((q, p)));
+        }
+    }
+    best.1
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DragKind {
+    Move(Sel),
+    WallEnd(usize, bool),
+    CurveR(usize, bool),
+    ArcEnd(usize, bool),
+}
+
+#[derive(Clone)]
+pub struct DragState {
+    pub kind: DragKind,
+    pub base: Doc,
+    pub start: P2,
+}
+
+/// Editing handles of the selection: (kind, plan position).
+fn handles(app: &App) -> Vec<(DragKind, [f64; 2])> {
+    let mut v = vec![];
+    match app.sel {
+        Some(Sel::Wall(i)) => {
+            if let Some(w) = app.doc.walls.get(i) {
+                v.push((DragKind::WallEnd(i, false), w.a.f()));
+                v.push((DragKind::WallEnd(i, true), w.b.f()));
+            }
+        }
+        Some(Sel::Curve(i)) => {
+            if let Some(c) = app.doc.curves.get(i) {
+                let (a0, sw) = (c.a0.to_f64(), c.sweep.to_f64());
+                match c.kind {
+                    CurveKind::Oval => {
+                        v.push((DragKind::CurveR(i, true), c.at(0.0, 0.0)));
+                        v.push((DragKind::CurveR(i, false), c.at(0.25, 0.0)));
+                    }
+                    CurveKind::Circle => v.push((DragKind::CurveR(i, true), c.at(0.0, 0.0))),
+                    CurveKind::Arc => {
+                        v.push((DragKind::CurveR(i, true), c.at(a0 + sw / 2.0, 0.0)));
+                        v.push((DragKind::ArcEnd(i, false), c.at(a0, 0.0)));
+                        v.push((DragKind::ArcEnd(i, true), c.at(a0 + sw, 0.0)));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+fn drag_preview(app: &App, ds: &DragState, sn: &Snapped, wpos: [f64; 2], md: u64) -> Result<Doc, String> {
+    let base = &ds.base;
+    let allow = app.st.allow_penalty;
+    let sp = base.edit_space(allow);
+    match ds.kind {
+        DragKind::Move(e) => {
+            let dx = crate::edit::Shift::between(&sp, &ds.start.x, &sn.p.x).ok_or("Δx ∉ D_k")?;
+            let dy = crate::edit::Shift::between(&sp, &ds.start.y, &sn.p.y).ok_or("Δy ∉ D_k")?;
+            if dx.is_zero() && dy.is_zero() {
+                return Err("move the cursor".into());
+            }
+            base.moved(e, &dx, &dy, allow)
+        }
+        DragKind::WallEnd(i, end_b) => {
+            let w = base.walls.get(i).ok_or("no wall")?;
+            match &w.diag {
+                None => base.wall_set_end(i, end_b, if w.horizontal() { &sn.p.x } else { &sn.p.y }, allow),
+                Some(dg) => {
+                    let (fixed, moving) = if end_b { (w.a.f(), w.b.f()) } else { (w.b.f(), w.a.f()) };
+                    let u = [moving[0] - fixed[0], moving[1] - fixed[1]];
+                    let ul = (u[0] * u[0] + u[1] * u[1]).sqrt().max(1e-9);
+                    let lf = ((wpos[0] - fixed[0]) * u[0] + (wpos[1] - fixed[1]) * u[1]) / ul;
+                    let df = lf / ((dg.p * dg.p + dg.q * dg.q) as f64).sqrt();
+                    let (d, _) = base.space.snap_cursor(df, md.max(4));
+                    base.wall_set_d(i, &d, end_b, allow)
+                }
+            }
+        }
+        DragKind::CurveR(i, xaxis) => {
+            let c = base.curves.get(i).ok_or("no curve")?;
+            let [cx, cy] = c.c.f();
+            let (dx, dy) = (wpos[0] - cx, wpos[1] - cy);
+            if c.kind == CurveKind::Oval {
+                let (r, _) = base.space.snap_cursor(if xaxis { dx.abs() } else { dy.abs() }, md);
+                if xaxis { base.set_curve_radii(i, &r, &c.ry) } else { base.set_curve_radii(i, &c.rx, &r) }
+            } else {
+                let (r, _) = base.space.snap_cursor((dx * dx + dy * dy).sqrt(), md);
+                base.set_curve_radii(i, &r, &r)
+            }
+        }
+        DragKind::ArcEnd(i, end) => {
+            let c = base.curves.get(i).ok_or("no curve")?;
+            let [cx, cy] = c.c.f();
+            let ad = crate::smooth::smooth_dens(base.space.k, 24).last().copied().unwrap_or(24);
+            let (t, _) = snap_turn(&base.space, [wpos[0] - cx, wpos[1] - cy], ad);
+            let a1 = sp.combine(&c.a0, &c.sweep, false).map_err(|e| e.reason)?.result;
+            let a1 = if a1.cmp_value(&Dim::one()).is_ge() { sp.combine(&a1, &Dim::one(), true).map_err(|e| e.reason)?.result } else { a1 };
+            if end { base.set_arc_angles(i, &c.a0, &t, allow) } else { base.set_arc_angles(i, &t, &a1, allow) }
+        }
+    }
+}
+
+/// A value typed while drawing (after the first click): exact lengths instead of the cursor.
+fn handle_typed(app: &mut App, txt: &str, sn: &Snapped, wpos: [f64; 2]) {
+    let Some(a) = app.pending.clone() else {
+        app.status = "type a value after the first click".into();
+        return;
+    };
+    let allow = app.st.allow_penalty;
+    let sp = app.doc.edit_space(allow);
+    let delta = [sn.f[0] - a.x.to_f64(), sn.f[1] - a.y.to_f64()];
+    let (sx, sy) = (delta[0] >= 0.0, delta[1] >= 0.0);
+    let (thick, height) = (app.st.thick.clone(), app.st.height.clone());
+    let res: Result<String, String> = (|| {
+        let notes = |v: &[(Dim, Option<String>)]| v.iter().filter_map(|x| x.1.clone()).collect::<Vec<_>>().join("; ");
+        match app.tool {
+            Tool::Wall => {
+                let v = app.doc.parse_lens(txt)?;
+                let l = v[0].0.clone();
+                app.checkpoint();
+                match wall_direction(app.doc.space.k, delta) {
+                    None => {
+                        let horiz = delta[0].abs() >= delta[1].abs();
+                        let b = if horiz {
+                            P2::new(crate::edit::shift(&sp, &a.x, &crate::edit::Shift { mag: l.clone(), neg: !sx })?, a.y.clone())
+                        } else {
+                            P2::new(a.x.clone(), crate::edit::shift(&sp, &a.y, &crate::edit::Shift { mag: l.clone(), neg: !sy })?)
+                        };
+                        app.doc.add_wall(a, b.clone(), thick, height)?;
+                        app.pending = Some(b);
+                        Ok(format!("wall L = {} U {}", l.fmt_frac(), notes(&v)))
+                    }
+                    Some((q, p)) => {
+                        let (d, note) = app.doc.diag_d_for_length(q, p, &l);
+                        let i = app.doc.add_wall_diag(a, &d, q, p, sx, sy, thick, height)?;
+                        app.pending = Some(app.doc.walls[i].b.clone());
+                        Ok(format!("diagonal {q}:{p}, d = {} {}", d.fmt_frac(), note.unwrap_or_default()))
+                    }
+                }
+            }
+            Tool::Room | Tool::Roof => {
+                let v = app.doc.parse_lens(txt)?;
+                let (w, h) = (v[0].0.clone(), v.get(1).map(|x| x.0.clone()).unwrap_or_else(|| v[0].0.clone()));
+                let b = P2::new(crate::edit::shift(&sp, &a.x, &crate::edit::Shift { mag: w.clone(), neg: !sx })?, crate::edit::shift(&sp, &a.y, &crate::edit::Shift { mag: h.clone(), neg: !sy })?);
+                app.checkpoint();
+                if app.tool == Tool::Room {
+                    let name = format!("Room {}", app.doc.rooms.len() + 1);
+                    app.doc.add_room(a, b, thick, height, name)?;
+                } else {
+                    let lv = app.doc.active_level;
+                    app.doc.add_roof_rect(app.st.roof_kind, &a, &b, app.st.pitch.clone(), lv)?;
+                }
+                app.pending = None;
+                Ok(format!("{} × {} U {}", w.fmt_frac(), h.fmt_frac(), notes(&v)))
+            }
+            Tool::Circle | Tool::Oval => {
+                let v = app.doc.parse_lens(txt)?;
+                let rx = v[0].0.clone();
+                let ry = if app.tool == Tool::Oval { v.get(1).map(|x| x.0.clone()).unwrap_or_else(|| rx.clone()) } else { rx.clone() };
+                app.checkpoint();
+                let kind = if app.tool == Tool::Circle { CurveKind::Circle } else { CurveKind::Oval };
+                app.doc.add_curve(kind, a, rx.clone(), ry.clone(), Dim::Zero, Dim::one(), thick, height)?;
+                app.pending = None;
+                Ok(format!("r = {} × {} U {}", rx.fmt_frac(), ry.fmt_frac(), notes(&v)))
+            }
+            Tool::Arc => match app.arc.clone() {
+                None => {
+                    let v = app.doc.parse_lens(txt)?;
+                    let [cx, cy] = a.f();
+                    let ad = crate::smooth::smooth_dens(app.doc.space.k, 24).last().copied().unwrap_or(24);
+                    let (t, _) = snap_turn(&app.doc.space, [wpos[0] - cx, wpos[1] - cy], ad);
+                    app.arc = Some((v[0].0.clone(), t.clone()));
+                    Ok(format!("arc r = {} U, start {} turn — now type the sweep (e.g. 90° or 1/4)", v[0].0.fmt_frac(), t.fmt_frac()))
+                }
+                Some((r, a0)) => {
+                    let (sw, note) = app.doc.parse_turn(txt)?;
+                    let a1 = sp.combine(&a0, &sw, false).map_err(|e| e.reason)?.result;
+                    app.checkpoint();
+                    app.doc.add_curve(CurveKind::Arc, a, r.clone(), r, a0, a1, thick, height)?;
+                    app.pending = None;
+                    app.arc = None;
+                    Ok(format!("arc sweep {} turn {}", sw.fmt_frac(), note.unwrap_or_default()))
+                }
+            },
+            Tool::Stair => {
+                let n: u32 = txt.trim().parse().map_err(|_| "type the number of risers")?;
+                let dir = if delta[0].abs() >= delta[1].abs() { if sx { 0 } else { 2 } } else if sy { 1 } else { 3 };
+                app.checkpoint();
+                app.doc.add_stair(a, dir, app.st.stair_w.clone(), n, app.st.stair_shape)?;
+                app.pending = None;
+                Ok(format!("stair with {n} risers"))
+            }
+            _ => Err("this tool takes no typed value".into()),
+        }
+    })();
+    match res {
+        Ok(m) => app.status = format!("✔ typed: {m}"),
+        Err(e) => {
+            app.status = format!("✖ {e}");
+            app.doc.push_log(false, format!("Typed '{txt}'"), vec![e]);
+        }
+    }
 }

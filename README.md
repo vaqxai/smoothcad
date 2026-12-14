@@ -46,11 +46,50 @@ Tests check the paper's numbers: 17 S-unit solutions for {2,3,5}; 38 pairs with 
 
 Tools (keys): **S**elect · **W**all (orthogonal or diagonal, chained) · **R**oom · **C**olumn ·
 **O**pening (catalogue) · **D**ivide span into n (odd divisions) · **G**uide · **M**easure ·
-**A**rc · c**I**rcle · o**V**al · s**T**air · roo**F** (flat, shed, gable, hip/pyramid, dome).
+**A**rc · c**I**rcle · o**V**al · s**T**air (straight, U with half landing, spiral) ·
+roo**F** (flat, shed, gable, hip/pyramid, dome) · section line (**X**) · proportion **L**ens.
 Storeys are listed in the left panel: pick the active one, add one on top, or hide upper storeys
 in 3D to look inside.
 Plan: wheel = zoom, right/middle drag = pan, Esc = cancel, Del = delete, Ctrl+Z/Y.
 3D: drag = orbit, right drag = pan, wheel = zoom.
+
+Editing:
+* **Select** shows handles. Drag an element to move it; walls lying on a room's boundary move
+  with the room. Drag wall ends, radius handles or arc ends to reshape. Every move is an engine
+  addition: a shift that would leave D_k is refused, or snapped when expanding the base is allowed.
+* The **inspector** takes typed values ("45", "3/2", "3 trakt", "1500 mm") for wall lengths
+  (the d of diagonal walls), radii, arc angles ("90°", "1/4"), thickness, height, storey height,
+  stair shape/risers/width, roof kind/pitch and roof glazing.
+* **While drawing**, type a number and press Enter, as in CAD software: a wall length in the
+  cursor's direction, a room or roof as "w × h", a radius, an arc sweep, or the number of stair
+  risers.
+* **Openings** go into straight and curved walls. In a curved wall, the start is snapped to the
+  simplest nearby turn fraction, and the span is the angular grid value whose chord is nearest
+  the catalogue width. Openings re-attach when the wall is shortened, and are dropped when they
+  no longer fit.
+* Walls are **joined**: a corner of two walls is mitred, and T-junctions and multi-wall nodes are
+  extended, so plan outlines, 3D, sections and DXF have clean corners.
+* **Project → Open / Save project JSON** loads and stores the whole document, exactly.
+
+Views and analysis:
+* **Section / Plan | Section**: a cut along the section line. Cut walls, slabs, stairs and glass
+  are drawn solid, everything beyond as a faded elevation, and roofs as a profile and silhouette,
+  with exact storey elevations and ridge heights.
+* **Smoothness heat-map**: each element is coloured by the largest prime its dimensions need.
+* **Proportion lens** (L): click A, then B. It shows A:B as an exact ratio, lists every other pair
+  on the storey with the same ratio (dashed lines), and gives the ratio of A to every other
+  element.
+* **Shrink the base**: re-snaps every stored value into a smaller D_k′, with a table of moves.
+  Equal values map to equal values, so joins survive. Lengths are recomputed by the engine of
+  D_k′. Values that cannot move, such as the plot width, are reported as blockers.
+* **Setting-out table / integer grid**: multiplying by M (the LCM of every denominator) turns
+  every point into an integer, as in §6.3. The table exports to CSV, and the plan can show the
+  integer grid.
+* **Areas & cost**: floor, wall-face, roof and glazing areas per storey, plus stairs, with editable
+  rates. Areas are exact where the model is exact: π·… for curves, surds for sloped roofs.
+* **Roof glazing**: an oculus in a dome (the shell stops at latitude cos φ = f), a rooflight in a
+  flat roof, or skylights on pitched slopes, with f ∈ {1/6, 1/5, 1/4, 1/3, 2/5, 1/2}. The glazed
+  area is f²·plan, a group operation.
 
 The engine trace panel shows every additive operation: GCD reduction → table hit or congruence
 sieve → base expansion / early exit → snap. The calculator is a port of the Python REPL
@@ -77,6 +116,9 @@ sieve → base expansion / early exit → snap. The calculator is a port of the 
 * Stairs use n risers where n and n−1 are both k-smooth (a Størmer pair; there are finitely many
   for each k). That makes riser = H·n⁻¹ and run = going·(n−1) pure group operations. n is the pair
   closest to a 175 mm riser, and the going is snapped from Blondel's 2r + g = 630 mm.
+  A U stair has n = 2m risers with (m, m−1) a Størmer pair, giving two flights of going·(m−1).
+  A spiral uses any smooth n near a 190 mm riser. Each tread turns sweep·n⁻¹ (a group operation),
+  and the walk-line going (at 2/3 of the radius) is a multiple of π, chosen near 230 mm.
 * Storey elevations are engine additions (elevation + height). For roofs, rise = pitch·run is a
   group operation. The rafter run·√(1+pitch²) needs one addition, 1 + pitch², and is exact for
   Pythagorean pitches (3/4 gives 5/4). A roof is stored by its centre and half-extents, so the

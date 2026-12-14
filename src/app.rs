@@ -1,5 +1,6 @@
 use crate::export;
-use crate::model::{CurveKind, Doc, OpeningKind, P2, RoofKind};
+use crate::analysis;
+use crate::model::{CurveKind, Doc, OpeningKind, P2, RoofKind, StairShape};
 use crate::smooth::{self, Dim, Q, SUnitTable};
 use crate::view2d::Cam2;
 use crate::view3d::Cam3;
@@ -20,10 +21,12 @@ pub enum Tool {
     Oval,
     Stair,
     Roof,
+    Section,
+    Lens,
 }
 
 impl Tool {
-    pub const ALL: [(Tool, &'static str, &'static str); 13] = [
+    pub const ALL: [(Tool, &'static str, &'static str); 15] = [
         (Tool::Select, "⬉ Select", "S"),
         (Tool::Wall, "╱ Wall", "W"),
         (Tool::Room, "▭ Room", "R"),
@@ -37,6 +40,8 @@ impl Tool {
         (Tool::Divide, "÷ Divide", "D"),
         (Tool::Guide, "┆ Guide", "G"),
         (Tool::Measure, "↔ Measure", "M"),
+        (Tool::Section, "✂ Section", "X"),
+        (Tool::Lens, "◎ Lens", "L"),
     ];
 }
 
@@ -45,18 +50,11 @@ pub enum ViewMode {
     Plan,
     Model,
     Split,
+    Section,
+    SplitSection,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sel {
-    Wall(usize),
-    Column(usize),
-    Guide(usize),
-    Room(usize),
-    Curve(usize),
-    Stair(usize),
-    Roof(usize),
-}
+pub use crate::model::ElemRef as Sel;
 
 pub struct Settings {
     pub thick: Dim,
@@ -73,6 +71,7 @@ pub struct Settings {
     pub stair_risers: u32,
     /// 3D: show storeys above the active one.
     pub show_upper: bool,
+    pub stair_shape: StairShape,
 }
 
 pub struct Calc {
@@ -109,6 +108,26 @@ pub struct App {
     pub show_about: bool,
     pub fit_request: bool,
     pub gl3: Option<std::sync::Arc<std::sync::Mutex<crate::gl3d::Gl3>>>,
+    pub cam_sec: crate::section::SecCam,
+    pub drag: Option<crate::view2d::DragState>,
+    /// Document shown by the views while a drag is in progress (the edit preview).
+    pub drag_view: Option<Doc>,
+    pub drag_commit: Option<Doc>,
+    /// Typed value while drawing.
+    pub typed: String,
+    pub typed_open: bool,
+    pub typed_focus: bool,
+    pub typed_submit: Option<String>,
+    pub lens: (Option<Sel>, Option<Sel>),
+    pub show_heat: bool,
+    pub show_grid: bool,
+    pub show_shrink: bool,
+    pub shrink_k: u32,
+    pub show_setout: bool,
+    pub show_areas: bool,
+    pub rates: analysis::Rates,
+    pub open_slot: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    pub open_wait: bool,
 }
 
 const KEY: &str = "smoothcad_doc_v2";
@@ -132,13 +151,74 @@ impl App {
             pending: None,
             arc: None,
             sel: None,
-            st: Settings { thick: Dim::frac(3, 2), height: Dim::int(24), col_d: Dim::int(3), divide_n: 3, vertical: true, catalog_idx: 0, allow_penalty: false, max_den: 12, roof_kind: RoofKind::Gable, pitch: Dim::frac(3, 4), stair_w: Dim::frac(15, 2), stair_risers: 0, show_upper: true },
+            st: Settings { thick: Dim::frac(3, 2), height: Dim::int(24), col_d: Dim::int(3), divide_n: 3, vertical: true, catalog_idx: 0, allow_penalty: false, max_den: 12, roof_kind: RoofKind::Gable, pitch: Dim::frac(3, 4), stair_w: Dim::frac(15, 2), stair_risers: 0, show_upper: true, stair_shape: StairShape::Straight },
             calc: Calc { current: total, input: String::new(), out: vec![] },
             status: "Ready".into(),
             show_schedule: false,
             show_about: false,
             fit_request: true,
+            cam_sec: Default::default(),
+            drag: None,
+            drag_view: None,
+            drag_commit: None,
+            typed: String::new(),
+            typed_open: false,
+            typed_focus: false,
+            typed_submit: None,
+            lens: (None, None),
+            show_heat: false,
+            show_grid: false,
+            show_shrink: false,
+            shrink_k: 5,
+            show_setout: false,
+            show_areas: false,
+            rates: Default::default(),
+            open_slot: Default::default(),
+            open_wait: false,
             gl3: cc.gl.as_ref().and_then(|gl| crate::gl3d::Gl3::new(gl)).map(|g| std::sync::Arc::new(std::sync::Mutex::new(g))),
+        }
+    }
+
+    /// Text field for an exact value; Enter parses it ("45", "3 trakt", "1500 mm" …) and returns it.
+    fn edit_field(&mut self, ui: &mut egui::Ui, label: &str, id: impl std::hash::Hash + std::fmt::Debug, cur: &Dim) -> Option<Dim> {
+        let mut out = None;
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let id = ui.make_persistent_id(id);
+            let mut txt: String = ui.data_mut(|m| m.get_temp(id)).unwrap_or_else(|| cur.fmt_frac());
+            let r = ui.add(egui::TextEdit::singleline(&mut txt).desired_width(90.0));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                match self.doc.parse_lens(&txt) {
+                    Ok(v) => {
+                        if let Some(n) = &v[0].1 {
+                            self.status = format!("ⓘ {n}");
+                        }
+                        out = Some(v[0].0.clone());
+                    }
+                    Err(e) => self.status = format!("✖ {e}"),
+                }
+            }
+            if !r.has_focus() {
+                txt = cur.fmt_frac();
+            }
+            ui.data_mut(|m| m.insert_temp(id, txt));
+            ui.label(RichText::new("U ↵").small().weak());
+        });
+        out
+    }
+
+    /// Apply an edit computed on a copy of the document (a rejected edit changes nothing).
+    fn apply(&mut self, r: Result<Doc, String>, what: &str) {
+        match r {
+            Ok(d) => {
+                self.checkpoint();
+                self.doc = d;
+                self.status = format!("✔ {what}");
+            }
+            Err(e) => {
+                self.status = format!("✖ {what}: {e}");
+                self.doc.push_log(false, format!("Edit rejected: {what}"), vec![e]);
+            }
         }
     }
 
@@ -203,7 +283,12 @@ impl App {
                         export::download("smoothcad_grid.json", "application/json", &export::integer_grid(&self.doc));
                         ui.close();
                     }
-                    if ui.button("Export project JSON").clicked() {
+                    if ui.button("📂 Open project JSON…").clicked() {
+                        export::open_text(self.open_slot.clone());
+                        self.open_wait = true;
+                        ui.close();
+                    }
+                    if ui.button("💾 Save project JSON").clicked() {
                         export::download("smoothcad_project.json", "application/json", &serde_json::to_string_pretty(&self.doc).unwrap_or_default());
                         ui.close();
                     }
@@ -217,11 +302,36 @@ impl App {
                 ui.separator();
                 ui.selectable_value(&mut self.view, ViewMode::Plan, "Plan 2D");
                 ui.selectable_value(&mut self.view, ViewMode::Model, "Model 3D");
-                ui.selectable_value(&mut self.view, ViewMode::Split, "Split");
+                ui.selectable_value(&mut self.view, ViewMode::Split, "Plan | 3D");
+                ui.selectable_value(&mut self.view, ViewMode::Section, "Section");
+                ui.selectable_value(&mut self.view, ViewMode::SplitSection, "Plan | Section");
                 if ui.button("⛶ Fit").clicked() {
                     self.fit_request = true;
                     self.cam3 = Cam3::default();
+                    self.cam_sec.fit = true;
                 }
+                ui.separator();
+                ui.menu_button("Analysis", |ui| {
+                    ui.checkbox(&mut self.show_heat, "Smoothness heat-map").on_hover_text("Colour every element by the largest prime its dimensions need");
+                    ui.checkbox(&mut self.show_grid, "Integer setting-out grid (×M)");
+                    if ui.button("◎ Proportion lens (L)").clicked() {
+                        self.tool = Tool::Lens;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Shrink the base…").clicked() {
+                        self.show_shrink = true;
+                        ui.close();
+                    }
+                    if ui.button("Setting-out table…").clicked() {
+                        self.show_setout = true;
+                        ui.close();
+                    }
+                    if ui.button("Areas & cost…").clicked() {
+                        self.show_areas = true;
+                        ui.close();
+                    }
+                });
                 ui.separator();
                 if ui.button("?").clicked() {
                     self.show_about = true;
@@ -294,7 +404,15 @@ impl App {
                         }
                     }).response.on_hover_text("Slopes p/q whose rafter factor √(p²+q²)/q stays in the smooth world; Pythagorean ones (3/4, 7/24…) give exact rafters. A dome uses rise = pitch·radius (1 = hemisphere).");
                 });
-                dim_picker(ui, "Stair width", &mut self.st.stair_w, &units, &self.doc);
+                ui.horizontal(|ui| {
+                    ui.label("Stair");
+                    egui::ComboBox::from_id_salt("stairshape").selected_text(self.st.stair_shape.name()).show_ui(ui, |ui| {
+                        for (k, n) in StairShape::ALL {
+                            ui.selectable_value(&mut self.st.stair_shape, k, n);
+                        }
+                    });
+                });
+                dim_picker(ui, if self.st.stair_shape == StairShape::Spiral { "Stair radius" } else { "Stair width" }, &mut self.st.stair_w, &units, &self.doc);
                 ui.horizontal(|ui| {
                     ui.label("Stair risers");
                     ui.add(egui::DragValue::new(&mut self.st.stair_risers).range(0..=60).custom_formatter(|v, _| if v < 2.0 { "auto (Størmer)".into() } else { format!("{v}") }));
@@ -323,8 +441,14 @@ impl App {
                     self.sel = None;
                     self.pending = None;
                 }
-                ui.label(RichText::new(format!("+{} U, h {} U", l.elevation.fmt_frac(), l.height.fmt_frac())).small().weak()).on_hover_text(format!("elevation {} · storey height {}", self.doc.unit.fmt_mm(&l.elevation), self.doc.unit.fmt_mm(&l.height)));
+                ui.label(RichText::new(format!("+{} U", l.elevation.fmt_frac())).small().weak()).on_hover_text(format!("elevation {} · storey height {}", self.doc.unit.fmt_mm(&l.elevation), self.doc.unit.fmt_mm(&l.height)));
             });
+            if self.doc.active_level == i {
+                if let Some(v) = self.edit_field(ui, "   storey height", ("lvh", i), &l.height) {
+                    let r = self.doc.set_level_height(i, &v, self.st.allow_penalty);
+                    self.apply(r, "storey height");
+                }
+            }
         }
         ui.horizontal(|ui| {
             if ui.button("+ Storey").on_hover_text("New storey on top: elevation = top elevation + top height (engine addition); its height is the current wall height").clicked() {
@@ -470,8 +594,36 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.space_ui(ui);
                 ui.separator();
+                if self.tool == Tool::Lens {
+                    self.lens_ui(ui);
+                    ui.separator();
+                }
                 self.inspector_ui(ui);
             });
+        });
+    }
+
+    fn lens_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("◎ Proportion lens");
+        let Some(a) = self.lens.0 else {
+            ui.label(RichText::new("Click an element in the plan. Its characteristic length (wall length, room width, radius, diameter…) becomes A.").weak());
+            return;
+        };
+        let pa = analysis::primary(&self.doc, a);
+        ui.label(format!("A = {} · {} = {} U", analysis::name(&self.doc, a), pa.as_ref().map(|p| p.0).unwrap_or(""), pa.as_ref().map(|p| p.1.fmt_frac()).unwrap_or_default()));
+        if let Some(b) = self.lens.1 {
+            if let Some(r) = analysis::ratio(&self.doc, a, b) {
+                ui.label(RichText::new(format!("A : B = {} = {}", r.fmt_frac(), r.fmt_factors())).monospace().strong());
+                let pairs = analysis::same_ratio_pairs(&self.doc, self.doc.active_level, &r);
+                ui.label(format!("{} pair(s) on this storey share this exact ratio (dashed in the plan)", pairs.len().saturating_sub(1)));
+            }
+        }
+        ui.label(RichText::new("Ratios to A on this storey (exact, simplest first):").small());
+        egui::ScrollArea::vertical().id_salt("lensgroups").max_height(220.0).show(ui, |ui| {
+            for (r, es) in analysis::ratio_groups(&self.doc, a).into_iter().take(40) {
+                let names: Vec<String> = es.iter().map(|e| analysis::name(&self.doc, *e)).collect();
+                ui.label(RichText::new(format!("A : X = {:<8}  {}", r.fmt_frac(), names.join(", "))).monospace().small());
+            }
         });
     }
 
@@ -562,6 +714,62 @@ impl App {
                         });
                     });
                 }
+                egui::CollapsingHeader::new("Edit").id_salt(("ew", i)).default_open(true).show(ui, |ui| {
+                    let allow = self.st.allow_penalty;
+                    match &w.diag {
+                        None => {
+                            if let Some(v) = self.edit_field(ui, "length", ("wl", i), &w.length) {
+                                let r = self.doc.wall_set_length(i, &v, allow);
+                                self.apply(r, "wall length");
+                            }
+                        }
+                        Some(dg) => {
+                            if let Some(v) = self.edit_field(ui, "leg unit d", ("wd", i), &dg.d) {
+                                let r = self.doc.wall_set_d(i, &v, true, allow);
+                                self.apply(r, "leg unit");
+                            }
+                            if let Some(e) = dg.len.exact() {
+                                if let Some(v) = self.edit_field(ui, "length", ("wle", i), &e) {
+                                    let (d, note) = self.doc.diag_d_for_length(dg.q, dg.p, &v);
+                                    let r = self.doc.wall_set_d(i, &d, true, allow);
+                                    self.apply(r, &format!("diagonal length {}", note.unwrap_or_default()));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(v) = self.edit_field(ui, "thickness", ("wt", i), &w.thick) {
+                        let mut d = self.doc.clone();
+                        d.walls[i].thick = v;
+                        d.embed_all();
+                        self.apply(Ok(d), "wall thickness");
+                    }
+                    if let Some(v) = self.edit_field(ui, "height", ("wh", i), &w.height) {
+                        let r = if w.openings.iter().any(|o| o.head.cmp_value(&v).is_gt()) {
+                            Err("an opening's head would be above the wall".to_string())
+                        } else {
+                            let mut d = self.doc.clone();
+                            d.walls[i].height = v;
+                            d.embed_all();
+                            Ok(d)
+                        };
+                        self.apply(r, "wall height");
+                    }
+                    let mut del = None;
+                    for (oi, o) in w.openings.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{} at {} U", o.name, o.offset.fmt_frac())).small());
+                            if ui.small_button("🗑").clicked() {
+                                del = Some(oi);
+                            }
+                        });
+                    }
+                    if let Some(oi) = del {
+                        let mut d = self.doc.clone();
+                        d.walls[i].openings.remove(oi);
+                        self.apply(Ok(d), "opening removed");
+                    }
+                    ui.label(RichText::new("Or drag the orange end handles in the plan; drag the wall itself to move it.").small().weak());
+                });
                 if !w.is_diag() { ui.horizontal(|ui| {
                     if ui.button("÷ Divide wall").on_hover_text("Guides at length/n (multiplicative, exact)").clicked() {
                         self.checkpoint();
@@ -608,6 +816,67 @@ impl App {
                     row(ui, "height", &c.height, &self.doc);
                 });
                 ui.label(RichText::new("π never enters the space: lengths and areas are exact multiples of π (group ops); only Ψ multiplies by π at output.").small().weak());
+                egui::CollapsingHeader::new("Edit").id_salt(("ec", i)).default_open(true).show(ui, |ui| {
+                    let allow = self.st.allow_penalty;
+                    if c.kind == CurveKind::Oval {
+                        if let Some(v) = self.edit_field(ui, "rx", ("crx", i), &c.rx) {
+                            let r = self.doc.set_curve_radii(i, &v, &c.ry);
+                            self.apply(r, "rx");
+                        }
+                        if let Some(v) = self.edit_field(ui, "ry", ("cry", i), &c.ry) {
+                            let r = self.doc.set_curve_radii(i, &c.rx, &v);
+                            self.apply(r, "ry");
+                        }
+                    } else if let Some(v) = self.edit_field(ui, "radius", ("cr", i), &c.rx) {
+                        let r = self.doc.set_curve_radii(i, &v, &v);
+                        self.apply(r, "radius");
+                    }
+                    if c.kind == CurveKind::Arc {
+                        ui.horizontal(|ui| {
+                            ui.label("angles (turns or °)");
+                            let id = ui.make_persistent_id(("cang", i));
+                            let mut txt: String = ui.data_mut(|m| m.get_temp(id)).unwrap_or_default();
+                            let r = ui.add(egui::TextEdit::singleline(&mut txt).hint_text("0 1/2  or  0° 180°").desired_width(110.0));
+                            if r.lost_focus() && ui.input(|k| k.key_pressed(egui::Key::Enter)) {
+                                let parts: Vec<&str> = txt.split_whitespace().collect();
+                                let res = (|| -> Result<Doc, String> {
+                                    if parts.len() != 2 {
+                                        return Err("type start and end".into());
+                                    }
+                                    let (a0, _) = self.doc.parse_turn(parts[0])?;
+                                    let (a1, _) = self.doc.parse_turn(parts[1])?;
+                                    self.doc.set_arc_angles(i, &a0, &a1, allow)
+                                })();
+                                self.apply(res, "arc angles");
+                            }
+                            ui.data_mut(|m| m.insert_temp(id, txt));
+                        });
+                    }
+                    if let Some(v) = self.edit_field(ui, "thickness", ("ct", i), &c.thick) {
+                        let mut d = self.doc.clone();
+                        d.curves[i].thick = v;
+                        self.apply(Ok(d), "thickness");
+                    }
+                    if let Some(v) = self.edit_field(ui, "height", ("ch", i), &c.height) {
+                        let mut d = self.doc.clone();
+                        d.curves[i].height = v;
+                        self.apply(Ok(d), "height");
+                    }
+                    let mut del = None;
+                    for (oi, o) in c.openings.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{} at {} turn, span {}", o.name, o.a.fmt_frac(), o.span.fmt_frac())).small());
+                            if ui.small_button("🗑").clicked() {
+                                del = Some(oi);
+                            }
+                        });
+                    }
+                    if let Some(oi) = del {
+                        let mut d = self.doc.clone();
+                        d.curves[i].openings.remove(oi);
+                        self.apply(Ok(d), "opening removed");
+                    }
+                });
                 if c.kind != CurveKind::Arc && ui.button("◓ Dome over this").on_hover_text("Dome roof on top of this wall's storey (rise = pitch·radius)").clicked() {
                     self.checkpoint();
                     if let Err(e) = self.doc.add_roof(RoofKind::Dome, c.c.clone(), c.rx.clone(), c.ry.clone(), self.st.pitch.clone(), c.level) {
@@ -622,19 +891,63 @@ impl App {
                     row(ui, "start x", &st.at.x, &self.doc);
                     row(ui, "start y", &st.at.y, &self.doc);
                     row(ui, "riser = H·n⁻¹", &st.riser, &self.doc);
-                    row(ui, "going", &st.going, &self.doc);
-                    row(ui, "run = g·(n−1)", &st.run, &self.doc);
-                    row(ui, "width", &st.width, &self.doc);
+                    let spiral = st.shape == StairShape::Spiral;
+                    // a spiral's going is stored as the coefficient of π (π stays symbolic)
+                    let g = if spiral { st.going.to_f64() * std::f64::consts::PI } else { st.going.to_f64() };
                     let um = self.doc.unit.unit_m_f64() * 1000.0;
+                    if spiral {
+                        ui.label("walk-line going");
+                        ui.label(RichText::new(format!("π·{} U ≈ {:.0} mm", st.going.fmt_frac(), g * um)).monospace());
+                        ui.end_row();
+                        row(ui, "sweep (turns)", &st.sweep, &self.doc);
+                        row(ui, "radius", &st.width, &self.doc);
+                    } else {
+                        row(ui, "going", &st.going, &self.doc);
+                        row(ui, "run = g·(n−1)", &st.run, &self.doc);
+                        row(ui, "width", &st.width, &self.doc);
+                    }
                     ui.label("Blondel 2r + g");
-                    ui.label(RichText::new(format!("{:.1} mm (target 600–650)", (2.0 * st.riser.to_f64() + st.going.to_f64()) * um)).monospace());
+                    ui.label(RichText::new(format!("{:.1} mm (target 600–650)", (2.0 * st.riser.to_f64() + g) * um)).monospace());
                     ui.end_row();
-                    let slope = st.riser.div(&st.going);
                     ui.label("pitch r/g");
-                    ui.label(RichText::new(format!("{} ({:.1}°)", slope.fmt_frac(), slope.to_f64().atan().to_degrees())).monospace());
+                    if spiral {
+                        ui.label(RichText::new(format!("{}/(π·{}) ({:.1}°)", st.riser.fmt_frac(), st.going.fmt_frac(), (st.riser.to_f64() / g).atan().to_degrees())).monospace());
+                    } else {
+                        let slope = st.riser.div(&st.going);
+                        ui.label(RichText::new(format!("{} ({:.1}°)", slope.fmt_frac(), slope.to_f64().atan().to_degrees())).monospace());
+                    }
                     ui.end_row();
                 });
-                ui.label(RichText::new(format!("n = {} and n−1 = {} are both smooth (a Størmer pair), so riser and run are pure group operations.", st.risers, st.risers - 1)).small().weak());
+                ui.label(RichText::new(match st.shape {
+                    StairShape::Straight => format!("n = {} and n−1 = {} are both smooth (a Størmer pair), so riser and run are pure group operations.", st.risers, st.risers - 1),
+                    StairShape::U => format!("n = 2m = {}: m = {} and m−1 = {} form the Størmer pair; each flight runs going·(m−1).", st.risers, st.risers / 2, st.risers / 2 - 1),
+                    StairShape::Spiral => format!("each tread turns sweep·n⁻¹ = {}·{}⁻¹ turn (group op); the walk-line going is π·{} U.", st.sweep.fmt_frac(), st.risers, st.going.fmt_frac()),
+                }).small().weak());
+                egui::CollapsingHeader::new("Edit").id_salt(("es", i)).default_open(true).show(ui, |ui| {
+                    let mut shape = st.shape;
+                    let mut n = st.risers;
+                    let mut changed = false;
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("ssh", i)).selected_text(shape.name()).show_ui(ui, |ui| {
+                            for (k, nm) in StairShape::ALL {
+                                changed |= ui.selectable_value(&mut shape, k, nm).changed();
+                            }
+                        });
+                        ui.label("risers");
+                        changed |= ui.add(egui::DragValue::new(&mut n).range(2..=60)).changed();
+                    });
+                    let mut width = st.width.clone();
+                    if let Some(v) = self.edit_field(ui, if shape == StairShape::Spiral { "radius" } else { "width" }, ("sw", i), &st.width) {
+                        width = v;
+                        changed = true;
+                    }
+                    if changed {
+                        // a new shape picks its own riser count (U needs n = 2m with a Størmer pair m)
+                        let n = if shape != st.shape { 0 } else { n };
+                        let r = self.doc.rebuild_stair(i, shape, n, &width, self.st.allow_penalty);
+                        self.apply(r, "stair rebuilt");
+                    }
+                });
             }
             Sel::Roof(i) => {
                 let Some(r) = self.doc.roofs.get(i).cloned() else { return };
@@ -663,6 +976,57 @@ impl App {
                     ui.label(RichText::new(format!("{} U²", plan.fmt_frac())).monospace());
                     ui.end_row();
                 });
+                egui::CollapsingHeader::new("Edit").id_salt(("er", i)).default_open(true).show(ui, |ui| {
+                    let (mut kind, mut pitch) = (r.kind, r.pitch.clone());
+                    let mut changed = false;
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("rk", i)).selected_text(kind.name()).show_ui(ui, |ui| {
+                            for (k, nm) in RoofKind::ALL {
+                                changed |= ui.selectable_value(&mut kind, k, nm).changed();
+                            }
+                        });
+                        egui::ComboBox::from_id_salt(("rp", i)).selected_text(format!("pitch {}", pitch.fmt_frac())).show_ui(ui, |ui| {
+                            for (q, p) in crate::view2d::wall_slopes(self.doc.space.k) {
+                                let d = Dim::frac(p, q);
+                                if ui.selectable_label(pitch.cmp_value(&d).is_eq(), format!("{p}/{q}  {:.1}°", (p as f64).atan2(q as f64).to_degrees())).clicked() {
+                                    pitch = d;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    });
+                    if changed {
+                        let res = self.doc.rebuild_roof(i, kind, &pitch);
+                        self.apply(res, "roof rebuilt");
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(match r.kind { RoofKind::Dome => "oculus", RoofKind::Flat => "rooflight", _ => "skylights" });
+                        let cur = r.glazing.clone();
+                        let label = cur.as_ref().map(|g| format!("f = {}", g.fmt_frac())).unwrap_or("none".into());
+                        let mut pick: Option<Option<Dim>> = None;
+                        egui::ComboBox::from_id_salt(("rg", i)).selected_text(label).show_ui(ui, |ui| {
+                            if ui.selectable_label(cur.is_none(), "none").clicked() {
+                                pick = Some(None);
+                            }
+                            for (a, b) in [(1, 6), (1, 5), (1, 4), (1, 3), (2, 5), (1, 2)] {
+                                let f = Dim::frac(a, b);
+                                if ui.selectable_label(cur.as_ref().is_some_and(|g| g.cmp_value(&f).is_eq()), format!("f = {a}/{b}")).clicked() {
+                                    pick = Some(Some(f));
+                                }
+                            }
+                        });
+                        if let Some(g) = pick {
+                            let mut d = self.doc.clone();
+                            d.roofs[i].glazing = g.clone();
+                            if let Some(f) = &g {
+                                let ga = f.mul(f).mul(&r.hx).mul(&r.hy).mul(&Dim::int(4));
+                                d.push_log(true, format!("Roof {i} glazing f = {}", f.fmt_frac()), vec![format!("glazed plan area = f²·plan = {} U² (group op){}", ga.fmt_frac(), if r.kind == RoofKind::Dome { " — oculus: π·f²·hx·hy" } else { "" })]);
+                            }
+                            d.embed_all();
+                            self.apply(Ok(d), "glazing");
+                        }
+                    });
+                });
             }
             Sel::Column(i) => {
                 let Some(c) = self.doc.columns.get(i).cloned() else { return };
@@ -677,11 +1041,27 @@ impl App {
                     row(ui, "circumference π≈22/7", &circ, &self.doc);
                 });
                 ui.label(RichText::new(format!("22/7 = 2¹·7⁻¹·11¹ lives in D_11 (order {}).", Dim::frac(22, 7).order())).small().weak());
+                if let Some(v) = self.edit_field(ui, "diameter", ("cd", i), &c.diameter) {
+                    let mut d = self.doc.clone();
+                    d.columns[i].diameter = v;
+                    self.apply(Ok(d), "column diameter");
+                }
+                if let Some(v) = self.edit_field(ui, "height", ("chh", i), &c.height) {
+                    let mut d = self.doc.clone();
+                    d.columns[i].height = v;
+                    self.apply(Ok(d), "column height");
+                }
             }
             Sel::Guide(i) => {
                 let Some(g) = self.doc.guides.get(i).cloned() else { return };
                 ui.label(RichText::new(format!("Guide #{i}: {} = …", if g.vertical { "x" } else { "y" })).strong());
                 egui::Grid::new("insp").show(ui, |ui| row(ui, "pos", &g.pos, &self.doc));
+                if let Some(v) = self.edit_field(ui, "position", ("gp", i), &g.pos) {
+                    let mut d = self.doc.clone();
+                    d.guides[i].pos = v;
+                    d.embed_all();
+                    self.apply(Ok(d), "guide moved");
+                }
             }
             Sel::Room(i) => {
                 let Some(r) = self.doc.rooms.get(i).cloned() else { return };
@@ -770,6 +1150,28 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{:?}", self.tool)).strong());
                 ui.separator();
+                if self.typed_open {
+                    ui.label(RichText::new("value:").color(Color32::from_rgb(230, 190, 110)));
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.typed).desired_width(160.0).hint_text("45 · 3 trakt · 1500 mm · 90°"));
+                    if self.typed_focus {
+                        r.request_focus();
+                        // put the caret after the first typed character
+                        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), r.id) {
+                            let n = self.typed.chars().count();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(n))));
+                            state.store(ui.ctx(), r.id);
+                        }
+                        self.typed_focus = false;
+                    }
+                    if r.lost_focus() {
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.typed.trim().is_empty() {
+                            self.typed_submit = Some(std::mem::take(&mut self.typed));
+                        }
+                        self.typed.clear();
+                        self.typed_open = false;
+                    }
+                    ui.separator();
+                }
                 ui.label(&self.status);
             });
         });
@@ -853,6 +1255,157 @@ impl App {
         self.show_schedule = open;
     }
 
+    fn shrink_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_shrink;
+        let mut apply = false;
+        egui::Window::new("Shrink the base (project-wide Proportional Snap)").open(&mut open).default_width(640.0).default_height(460.0).show(ctx, |ui| {
+            ui.label("Project every stored dimension into a smaller space D_k′. Equal values snap to equal values, so joins survive; derived lengths are recomputed by the engine of D_k′.");
+            ui.horizontal(|ui| {
+                ui.label("target k′");
+                for p in crate::smooth::PRIMES.iter().copied().filter(|p| *p < self.doc.space.k) {
+                    ui.selectable_value(&mut self.shrink_k, p, format!("{p}"));
+                }
+            });
+            if self.shrink_k >= self.doc.space.k {
+                ui.label("The space is already as small as it gets.");
+                return;
+            }
+            let rep = analysis::shrink_report(&self.doc, self.shrink_k);
+            for b in &rep.blockers {
+                ui.label(RichText::new(format!("⚠ {b}")).color(Color32::LIGHT_RED));
+            }
+            ui.label(format!("{} dimension(s) would move, {} stay; largest move {:.1} mm", rep.rows.len(), rep.unchanged, rep.max_mm));
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                egui::Grid::new("shrink").striped(true).show(ui, |ui| {
+                    for h in ["element", "dimension", "now", "→ in D_k′", "δ mm"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    for r in rep.rows.iter().take(300) {
+                        ui.label(&r.elem);
+                        ui.label(r.dim);
+                        ui.label(RichText::new(format!("{} ({})", r.old.fmt_frac(), r.old.fmt_factors())).monospace().small());
+                        ui.label(RichText::new(format!("{} ({})", r.new.fmt_frac(), r.new.fmt_factors())).monospace().small());
+                        ui.label(format!("{:.1}", r.delta_mm));
+                        ui.end_row();
+                    }
+                });
+            });
+            if ui.add_enabled(rep.blockers.is_empty(), egui::Button::new(format!("Apply: shrink to D_{}", self.shrink_k))).clicked() {
+                apply = true;
+            }
+        });
+        if apply {
+            match analysis::apply_shrink(&self.doc, self.shrink_k) {
+                Ok((d, notes)) => {
+                    self.checkpoint();
+                    self.doc = d;
+                    self.status = format!("✔ base shrunk to D_{} ({} note(s))", self.shrink_k, notes.len());
+                }
+                Err(e) => self.status = format!("✖ {e}"),
+            }
+        }
+        self.show_shrink = open;
+    }
+
+    fn setout_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_setout;
+        egui::Window::new("Setting-out table (integer grid ×M, §6.3)").open(&mut open).default_width(620.0).default_height(420.0).show(ctx, |ui| {
+            let (m, rows) = analysis::setting_out(&self.doc);
+            ui.label(format!("Multiply every coordinate by M = {} = {}: all of them become integers. Grid step = 1/M U = {} m.", m.fmt_frac(), m.fmt_factors(), self.doc.unit.unit_m().div(&m.to_q())));
+            if ui.button("⬇ CSV").clicked() {
+                export::download("smoothcad_setting_out.csv", "text/csv", &analysis::setting_out_csv(&self.doc));
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("setout").striped(true).show(ui, |ui| {
+                    for h in ["element", "point", "X = x·M", "Y = y·M", "x mm", "y mm"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    for r in rows {
+                        for c in r {
+                            ui.label(RichText::new(c).monospace().small());
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        self.show_setout = open;
+    }
+
+    fn areas_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_areas;
+        egui::Window::new("Areas & cost").open(&mut open).default_width(720.0).default_height(480.0).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("rates per m²:");
+                for (n, v) in [("floor", &mut self.rates.floor), ("wall", &mut self.rates.wall), ("roof", &mut self.rates.roof), ("glazing", &mut self.rates.glazing)] {
+                    ui.label(n);
+                    ui.add(egui::DragValue::new(v).speed(1.0).range(0.0..=100000.0));
+                }
+                ui.label("stair (each)");
+                ui.add(egui::DragValue::new(&mut self.rates.stair).speed(10.0).range(0.0..=1e7));
+                if ui.button("⬇ CSV").clicked() {
+                    export::download("smoothcad_areas.csv", "text/csv", &analysis::areas_csv(&self.doc, &self.rates));
+                }
+            });
+            ui.label(RichText::new("Exact column: rectangles are group ops, curved areas exact multiples of π, sloped roofs surds √(1+pitch²)·plan; m² and money only at the output layer Ψ.").small().weak());
+            let rows = analysis::areas(&self.doc, &self.rates);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("areas").striped(true).show(ui, |ui| {
+                    for h in ["storey", "group", "item", "exact", "m²", "cost"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    let mut cur: Option<usize> = None;
+                    let (mut sm, mut sc) = (0.0, 0.0);
+                    let flush = |ui: &mut egui::Ui, st: usize, sm: f64, sc: f64| {
+                        ui.label(RichText::new(format!("S{st}")).strong());
+                        ui.label("");
+                        ui.label(RichText::new("storey total").strong());
+                        ui.label("");
+                        ui.label("");
+                        ui.label(RichText::new(format!("{sc:.0}")).strong());
+                        ui.end_row();
+                        let _ = sm;
+                    };
+                    let (mut tm, mut tc) = (0.0, 0.0);
+                    for r in &rows {
+                        if cur.is_some_and(|c| c != r.storey) {
+                            flush(ui, cur.unwrap(), sm, sc);
+                            (sm, sc) = (0.0, 0.0);
+                        }
+                        cur = Some(r.storey);
+                        ui.label(format!("S{}", r.storey));
+                        ui.label(r.group);
+                        ui.label(&r.item);
+                        ui.label(RichText::new(&r.exact).monospace().small());
+                        ui.label(format!("{:.2}", r.m2));
+                        ui.label(format!("{:.0}", r.cost));
+                        ui.end_row();
+                        sm += r.m2;
+                        sc += r.cost;
+                        if r.group == "floor" {
+                            tm += r.m2;
+                        }
+                        tc += r.cost;
+                    }
+                    if let Some(c) = cur {
+                        flush(ui, c, sm, sc);
+                    }
+                    ui.label("");
+                    ui.label("");
+                    ui.label(RichText::new(format!("TOTAL · floor area {tm:.2} m²")).strong());
+                    ui.label("");
+                    ui.label("");
+                    ui.label(RichText::new(format!("{tc:.0}")).strong());
+                    ui.end_row();
+                });
+            });
+        });
+        self.show_areas = open;
+    }
+
     fn about_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_about;
         egui::Window::new("About SmoothCAD").open(&mut open).default_width(520.0).show(ctx, |ui| {
@@ -860,15 +1413,40 @@ impl App {
             ui.separator();
             ui.label(RichText::new("Plan: wheel = zoom · middle/right drag = pan · Esc = cancel · Del = delete · Ctrl+Z / Ctrl+Y").small());
             ui.label(RichText::new("3D: left drag = orbit · right/middle drag = pan · wheel = zoom").small());
-            ui.label(RichText::new("Keys: S W R C O D G M A I V T F switch tools").small());
+            ui.label(RichText::new("Keys: S W R C O D G M A I V T F X L switch tools · while drawing, type a number (\"45\", \"3 trakt\", \"1500 mm\", \"90°\") + Enter").small());
+            ui.label(RichText::new("Select: drag an element to move it, drag its handles (wall ends, radii, arc ends) to reshape; every edit goes through the engine").small());
             ui.separator();
             ui.label(RichText::new("Walls snap to the axes or to smooth slopes q:p with p²+q² smooth: L = d·√(p²+q²) is a group op (exact in D_k for Pythagorean slopes 4:3, 24:7). Circles, ovals and arcs keep radii on the multiplicative grid and angles on the angular grid (n/d turns); π stays symbolic. Stairs pick n risers from Størmer pairs (n, n−1 both smooth). Roof rise = pitch·run; rafters are surds."));
+            ui.separator();
+            ui.label(RichText::new("Analysis: the smoothness heat-map colours each element by the largest prime its dimensions need; the proportion lens (L) shows A:B as an exact ratio and every other pair sharing it; Shrink the base re-snaps the whole project into D_k′; the setting-out table multiplies everything by M into integers; Areas & cost lists exact areas per storey (π and surds kept symbolic). ✂ Section (X) draws a cut through the model with exact storey levels."));
         });
         self.show_about = open;
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let text: String = ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.as_str()) } else { None }).collect());
+        if self.typed_open {
+            // the field is open but not focused yet (fast typing): keep the characters
+            self.typed.push_str(&text);
+            if !text.is_empty() {
+                self.typed_focus = true;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !self.typed.trim().is_empty() {
+                self.typed_submit = Some(std::mem::take(&mut self.typed));
+                self.typed_open = false;
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.typed.clear();
+                self.typed_open = false;
+            }
+            return;
+        }
+        if self.pending.is_some() && text.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+            self.typed = text;
+            self.typed_open = true;
+            self.typed_focus = true;
             return;
         }
         let (undo, redo, del, esc, keys) = ctx.input(|i| {
@@ -900,6 +1478,8 @@ impl App {
         if esc {
             self.pending = None;
             self.arc = None;
+            self.drag = None;
+            self.lens = (None, None);
             self.sel = None;
         }
         if let Some(t) = keys {
@@ -945,23 +1525,61 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
+        // a file picked in "Open project JSON…"
+        if self.open_wait {
+            let got = self.open_slot.borrow_mut().take();
+            match got {
+                Some(txt) => {
+                    self.open_wait = false;
+                    match serde_json::from_str::<Doc>(&txt) {
+                        Ok(mut d) => {
+                            d.embed_all();
+                            self.checkpoint();
+                            self.doc = d;
+                            self.sel = None;
+                            self.fit_request = true;
+                            self.status = "✔ project opened".into();
+                        }
+                        Err(e) => self.status = format!("✖ not a SmoothCAD project: {e}"),
+                    }
+                }
+                None => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
+            }
+        }
         self.top_bar(ui);
         self.status_bar(ui);
         self.left_panel(ui);
         self.right_panel(ui);
         self.bottom_panel(ui);
+        // while dragging, the views show the edit preview
+        let saved = self.drag_view.take().map(|v| std::mem::replace(&mut self.doc, v));
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
             match self.view {
                 ViewMode::Plan => crate::view2d::show(self, ui, rect),
                 ViewMode::Model => crate::view3d::show(self, ui, rect),
-                ViewMode::Split => {
+                ViewMode::Section => crate::section::show(self, ui, rect),
+                ViewMode::Split | ViewMode::SplitSection => {
                     let (l, r) = rect.split_left_right_at_fraction(0.55);
                     crate::view2d::show(self, ui, l.shrink2(egui::vec2(1.0, 0.0)));
-                    crate::view3d::show(self, ui, r.shrink2(egui::vec2(1.0, 0.0)));
+                    if self.view == ViewMode::Split {
+                        crate::view3d::show(self, ui, r.shrink2(egui::vec2(1.0, 0.0)));
+                    } else {
+                        crate::section::show(self, ui, r.shrink2(egui::vec2(1.0, 0.0)));
+                    }
                 }
             }
         });
+        if let Some(s) = saved {
+            self.doc = s;
+        }
+        if let Some(c) = self.drag_commit.take() {
+            self.checkpoint();
+            self.doc = c;
+        }
+        self.shrink_window(&ctx);
+        self.setout_window(&ctx);
+        self.areas_window(&ctx);
         self.setup_window(&ctx);
         self.schedule_window(&ctx);
         self.about_window(&ctx);

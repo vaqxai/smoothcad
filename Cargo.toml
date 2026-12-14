@@ -20,7 +20,7 @@ eframe = { version = "0.38", default-features = false, features = ["wayland", "x
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Window", "Document", "HtmlCanvasElement", "Element", "Blob", "BlobPropertyBag", "Url", "HtmlAnchorElement", "HtmlElement"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "HtmlCanvasElement", "Element", "Blob", "BlobPropertyBag", "Url", "HtmlAnchorElement", "HtmlElement", "HtmlInputElement", "FileList", "File", "FileReader"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 
