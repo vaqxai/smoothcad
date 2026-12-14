@@ -1,8 +1,9 @@
-//! 3D model view: walls (cut by openings), columns, floors — rendered with a painter's algorithm.
+//! 3D model view: walls (straight, diagonal, curved; cut by openings), columns, stairs, slabs and roofs,
+//! stacked by storey elevation. GPU depth-buffered, with a painter's-algorithm software fallback.
 
 use crate::app::{App, Sel};
 use crate::model::OpeningKind;
-use crate::view2d::wall_pieces;
+use crate::view2d::{wall_at, wall_pieces, wall_quad};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2};
 
 pub struct Cam3 {
@@ -41,20 +42,27 @@ struct Poly {
 }
 
 fn boxq(out: &mut Vec<Poly>, lo: V3, hi: V3, color: Color32) {
-    boxe(out, lo, hi, color, true)
+    let q = [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]];
+    prism(out, &q, lo[2], hi[2], color, true);
 }
 
-fn boxe(out: &mut Vec<Poly>, lo: V3, hi: V3, color: Color32, edge: bool) {
-    let [x0, y0, z0] = lo;
-    let [x1, y1, z1] = hi;
-    let f = |pts: [V3; 4]| Poly { pts: pts.to_vec(), color, cull: true, edge };
-    out.push(f([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]])); // top
-    out.push(f([[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]])); // bottom
-    out.push(f([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]])); // -y
-    out.push(f([[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]])); // +y
-    out.push(f([[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]])); // -x
-    out.push(f([[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]])); // +x
+/// Extrude a convex footprint between z0 and z1 (top, bottom and the side faces).
+fn prism(out: &mut Vec<Poly>, q: &[[f64; 2]], z0: f64, z1: f64, color: Color32, edge: bool) {
+    let n = q.len();
+    out.push(Poly { pts: q.iter().map(|p| [p[0], p[1], z1]).collect(), color, cull: false, edge });
+    out.push(Poly { pts: q.iter().rev().map(|p| [p[0], p[1], z0]).collect(), color, cull: false, edge });
+    for i in 0..n {
+        let (a, b) = (q[i], q[(i + 1) % n]);
+        out.push(Poly { pts: vec![[a[0], a[1], z0], [b[0], b[1], z0], [b[0], b[1], z1], [a[0], a[1], z1]], color, cull: false, edge });
+    }
 }
+
+fn visible(app: &App, level: usize) -> bool {
+    app.st.show_upper || level <= app.doc.active_level
+}
+
+const SELC: Color32 = Color32::from_rgb(255, 180, 90);
+const WALLC: Color32 = Color32::from_rgb(226, 220, 205);
 
 /// Faces to draw plus explicit outline segments (walls are outlined as whole elements, so the
 /// internal seams between the boxes a wall is split into at its openings never show).
@@ -65,40 +73,43 @@ fn build(app: &App) -> (Vec<Poly>, Vec<Poly>, Vec<[V3; 2]>) {
     let mut polys = vec![];
     let (w, d) = (doc.total_width().to_f64(), doc.plot_depth.to_f64());
     flat.push(Poly { pts: vec![[0.0, 0.0, 0.0], [w, 0.0, 0.0], [w, d, 0.0], [0.0, d, 0.0]], color: Color32::from_rgb(52, 66, 56), cull: false, edge: true });
-    for r in &doc.rooms {
+    for r in doc.rooms.iter().filter(|r| visible(app, r.level)) {
         let [x, y] = r.min.f();
         let (rw, rh) = (r.w.to_f64(), r.h.to_f64());
-        flat.push(Poly { pts: vec![[x, y, 0.05], [x + rw, y, 0.05], [x + rw, y + rh, 0.05], [x, y + rh, 0.05]], color: Color32::from_rgb(150, 132, 108), cull: false, edge: false });
+        let z = doc.z0(r.level);
+        let q = [[x, y], [x + rw, y], [x + rw, y + rh], [x, y + rh]];
+        if r.level == 0 {
+            flat.push(Poly { pts: q.iter().map(|p| [p[0], p[1], 0.05]).collect(), color: Color32::from_rgb(150, 132, 108), cull: false, edge: false });
+        } else {
+            // floor slab of an upper storey
+            prism(&mut polys, &q, z - 1.0, z + 0.05, Color32::from_rgb(170, 150, 124), true);
+        }
     }
     for (wi, wl) in doc.walls.iter().enumerate() {
+        if !visible(app, wl.level) {
+            continue;
+        }
         let sel = app.sel == Some(Sel::Wall(wi));
-        let base = if sel { Color32::from_rgb(255, 180, 90) } else { Color32::from_rgb(226, 220, 205) };
+        let base = if sel { SELC } else { WALLC };
         let t = wl.thick.to_f64() / 2.0;
         let h = wl.height.to_f64();
-        let rect = |a: f64, b: f64| -> ([f64; 2], [f64; 2]) {
-            if wl.horizontal() {
-                let y = wl.a.y.to_f64();
-                ([a, y - t], [b, y + t])
-            } else {
-                let x = wl.a.x.to_f64();
-                ([x - t, a], [x + t, b])
-            }
-        };
+        let z0 = doc.z0(wl.level);
         // map (along-axis s, across-axis offset c, height z) → world
         let at = |s: f64, c: f64, z: f64| -> V3 {
-            if wl.horizontal() { [s, wl.a.y.to_f64() + c, z] } else { [wl.a.x.to_f64() + c, s, z] }
+            let p = wall_at(wl, s, c);
+            [p[0], p[1], z0 + z]
         };
         for (a, b, op) in wall_pieces(wl) {
-            let (lo, hi) = rect(a, b);
+            let q = wall_quad(wl, a, b);
             match op {
-                None => boxe(&mut polys, [lo[0], lo[1], 0.0], [hi[0], hi[1], h], base, false),
+                None => prism(&mut polys, &q, z0, z0 + h, base, false),
                 Some(o) => {
                     let (sill, head) = (o.sill.to_f64(), o.head.to_f64());
                     if sill > 0.0 {
-                        boxe(&mut polys, [lo[0], lo[1], 0.0], [hi[0], hi[1], sill], base, false);
+                        prism(&mut polys, &q, z0, z0 + sill, base, false);
                     }
                     if head < h {
-                        boxe(&mut polys, [lo[0], lo[1], head], [hi[0], hi[1], h], base, false);
+                        prism(&mut polys, &q, z0 + head, z0 + h, base, false);
                     }
                     // opening reveal: jambs, sill and head lines on both faces + through the thickness
                     for c in [-t, t] {
@@ -119,26 +130,62 @@ fn build(app: &App) -> (Vec<Poly>, Vec<Poly>, Vec<[V3; 2]>) {
                         }
                     }
                     if o.kind == OpeningKind::Window {
-                        let (pa, pb) = if wl.horizontal() {
-                            let y = wl.a.y.to_f64();
-                            ([lo[0], y], [hi[0], y])
-                        } else {
-                            let x = wl.a.x.to_f64();
-                            ([x, lo[1]], [x, hi[1]])
-                        };
-                        polys.push(Poly { pts: vec![[pa[0], pa[1], sill], [pb[0], pb[1], sill], [pb[0], pb[1], head], [pa[0], pa[1], head]], color: Color32::from_rgba_unmultiplied(120, 180, 240, 110), cull: false, edge: false });
+                        polys.push(Poly { pts: vec![at(a, 0.0, sill), at(b, 0.0, sill), at(b, 0.0, head), at(a, 0.0, head)], color: Color32::from_rgba_unmultiplied(120, 180, 240, 110), cull: false, edge: false });
                     }
                 }
             }
         }
+        if wl.is_diag() {
+            // a diagonal wall is outlined on its own (the union filter below works on orthogonal boxes)
+            let q = wall_quad(wl, -t, wl.len_f64() + t);
+            for i in 0..4 {
+                let (p, r) = (q[i], q[(i + 1) % 4]);
+                for z in [z0, z0 + h] {
+                    lines.push([[p[0], p[1], z], [r[0], r[1], z]]);
+                }
+                lines.push([[p[0], p[1], z0], [p[0], p[1], z0 + h]]);
+            }
+        }
     }
-    wall_outlines(doc, &mut lines);
+    wall_outlines(app, &mut lines);
+    for (ci, c) in doc.curves.iter().enumerate() {
+        if !visible(app, c.level) {
+            continue;
+        }
+        let col = if app.sel == Some(Sel::Curve(ci)) { SELC } else { WALLC };
+        let t = c.thick.to_f64() / 2.0;
+        let (z0, z1) = (doc.z0(c.level), doc.z0(c.level) + c.height.to_f64());
+        let (o, i) = (c.points(t), c.points(-t));
+        for k in 0..o.len() - 1 {
+            prism(&mut polys, &[o[k], o[k + 1], i[k + 1], i[k]], z0, z1, col, false);
+        }
+        for ring in [&o, &i] {
+            for k in 0..ring.len() - 1 {
+                for z in [z0, z1] {
+                    lines.push([[ring[k][0], ring[k][1], z], [ring[k + 1][0], ring[k + 1][1], z]]);
+                }
+            }
+        }
+        if !c.closed() {
+            for (p, q) in [(o[0], i[0]), (*o.last().unwrap(), *i.last().unwrap())] {
+                for z in [z0, z1] {
+                    lines.push([[p[0], p[1], z], [q[0], q[1], z]]);
+                }
+                lines.push([[p[0], p[1], z0], [p[0], p[1], z1]]);
+                lines.push([[q[0], q[1], z0], [q[0], q[1], z1]]);
+            }
+        }
+    }
     for (ci, c) in doc.columns.iter().enumerate() {
+        if !visible(app, c.level) {
+            continue;
+        }
         let sel = app.sel == Some(Sel::Column(ci));
-        let col = if sel { Color32::from_rgb(255, 180, 90) } else { Color32::from_rgb(236, 232, 222) };
+        let col = if sel { SELC } else { Color32::from_rgb(236, 232, 222) };
         let [cx, cy] = c.at.f();
         let r = c.diameter.to_f64() / 2.0;
         let h = c.height.to_f64();
+        let z0 = doc.z0(c.level);
         let n = 16;
         let p = |k: usize| {
             let a = k as f64 / n as f64 * std::f64::consts::TAU;
@@ -146,53 +193,148 @@ fn build(app: &App) -> (Vec<Poly>, Vec<Poly>, Vec<[V3; 2]>) {
         };
         for k in 0..n {
             let (a, b) = (p(k), p(k + 1));
-            polys.push(Poly { pts: vec![[a[0], a[1], 0.0], [b[0], b[1], 0.0], [b[0], b[1], h], [a[0], a[1], h]], color: col, cull: true, edge: false });
+            polys.push(Poly { pts: vec![[a[0], a[1], z0], [b[0], b[1], z0], [b[0], b[1], z0 + h], [a[0], a[1], z0 + h]], color: col, cull: true, edge: false });
         }
-        polys.push(Poly { pts: (0..n).map(|k| { let q = p(k); [q[0], q[1], h] }).collect(), color: col, cull: true, edge: true });
+        polys.push(Poly { pts: (0..n).map(|k| { let q = p(k); [q[0], q[1], z0 + h] }).collect(), color: col, cull: true, edge: true });
         // abacus
-        boxq(&mut polys, [cx - r * 1.3, cy - r * 1.3, h], [cx + r * 1.3, cy + r * 1.3, h + r * 0.6], col);
+        boxq(&mut polys, [cx - r * 1.3, cy - r * 1.3, z0 + h], [cx + r * 1.3, cy + r * 1.3, z0 + h + r * 0.6], col);
+    }
+    for (si, st) in doc.stairs.iter().enumerate() {
+        if !visible(app, st.level) {
+            continue;
+        }
+        let col = if app.sel == Some(Sel::Stair(si)) { SELC } else { Color32::from_rgb(200, 196, 190) };
+        let q = st.quad();
+        let u = st.dir_v();
+        let (g, r, z0) = (st.going.to_f64(), st.riser.to_f64(), doc.z0(st.level));
+        for k in 0..st.risers.saturating_sub(1) {
+            let (s0, s1) = (g * k as f64, g * (k + 1) as f64);
+            let off = |s: f64, p: [f64; 2]| [p[0] + u[0] * s, p[1] + u[1] * s];
+            let fp = [off(s0, q[0]), off(s0, q[1]), off(s1, q[1]), off(s1, q[0])];
+            prism(&mut polys, &fp, z0, z0 + r * (k + 1) as f64, col, true);
+        }
+    }
+    for (ri, rf) in doc.roofs.iter().enumerate() {
+        if !(app.st.show_upper || rf.level < doc.active_level) {
+            continue;
+        }
+        let sel = app.sel == Some(Sel::Roof(ri));
+        roof(&mut polys, &mut lines, rf, doc.z1(rf.level), sel);
     }
     (flat, polys, lines)
 }
 
-/// Wall outlines drawn only where they are real edges of the union of wall volumes: vertical edges at
-/// corners of the union of footprints, top/bottom edges where they bound it. Junctions and corners
-/// where walls overlap therefore show no seams.
-fn wall_outlines(doc: &crate::model::Doc, lines: &mut Vec<[V3; 2]>) {
+fn roof(polys: &mut Vec<Poly>, lines: &mut Vec<[V3; 2]>, rf: &crate::model::Roof, zb: f64, sel: bool) {
+    use crate::model::RoofKind;
+    let [cx, cy] = rf.c.f();
+    let (hx, hy, rise) = (rf.hx.to_f64(), rf.hy.to_f64(), rf.rise.to_f64());
+    let col = if sel {
+        SELC
+    } else if rf.kind == RoofKind::Dome {
+        Color32::from_rgb(120, 168, 150)
+    } else if rf.kind == RoofKind::Flat {
+        Color32::from_rgb(170, 168, 160)
+    } else {
+        Color32::from_rgb(190, 108, 84)
+    };
+    let (x0, x1, y0, y1) = (cx - hx, cx + hx, cy - hy, cy + hy);
+    let mut face = |pts: Vec<V3>| polys.push(Poly { pts, color: col, cull: false, edge: true });
+    // swap axes so that every roof is built with its ridge (or rise direction) along x
+    let rx = rf.ridge_x;
+    let p = |u: f64, v: f64, z: f64| -> V3 { if rx { [u, v, z] } else { [v, u, z] } };
+    let (u0, u1, v0, v1, cu, cv, hu, hv) = if rx { (x0, x1, y0, y1, cx, cy, hx, hy) } else { (y0, y1, x0, x1, cy, cx, hy, hx) };
+    let _ = (cu, hu);
+    match rf.kind {
+        RoofKind::Flat => {
+            prism(polys, &[[x0, y0], [x1, y0], [x1, y1], [x0, y1]], zb, zb + 1.0, col, true);
+        }
+        RoofKind::Shed => {
+            // rises across the short span (v), high side at v1
+            let z1 = zb + rise;
+            face(vec![p(u0, v0, zb), p(u1, v0, zb), p(u1, v1, z1), p(u0, v1, z1)]);
+            face(vec![p(u0, v1, zb), p(u1, v1, zb), p(u1, v1, z1), p(u0, v1, z1)]);
+            face(vec![p(u0, v0, zb), p(u0, v1, zb), p(u0, v1, z1)]);
+            face(vec![p(u1, v0, zb), p(u1, v1, zb), p(u1, v1, z1)]);
+        }
+        RoofKind::Gable => {
+            let zr = zb + rise;
+            face(vec![p(u0, v0, zb), p(u1, v0, zb), p(u1, cv, zr), p(u0, cv, zr)]);
+            face(vec![p(u0, v1, zb), p(u1, v1, zb), p(u1, cv, zr), p(u0, cv, zr)]);
+            face(vec![p(u0, v0, zb), p(u0, v1, zb), p(u0, cv, zr)]);
+            face(vec![p(u1, v0, zb), p(u1, v1, zb), p(u1, cv, zr)]);
+        }
+        RoofKind::Hip => {
+            let zr = zb + rise;
+            let l = (hu - hv).max(0.0);
+            let (r0, r1) = (cu - l, cu + l);
+            face(vec![p(u0, v0, zb), p(u1, v0, zb), p(r1, cv, zr), p(r0, cv, zr)]);
+            face(vec![p(u0, v1, zb), p(u1, v1, zb), p(r1, cv, zr), p(r0, cv, zr)]);
+            face(vec![p(u0, v0, zb), p(u0, v1, zb), p(r0, cv, zr)]);
+            face(vec![p(u1, v0, zb), p(u1, v1, zb), p(r1, cv, zr)]);
+        }
+        RoofKind::Dome => {
+            let (nl, nm) = (10usize, 48usize);
+            let pt = |i: usize, j: usize| -> V3 {
+                let phi = i as f64 / nl as f64 * std::f64::consts::FRAC_PI_2;
+                let th = j as f64 / nm as f64 * std::f64::consts::TAU;
+                [cx + hx * phi.cos() * th.cos(), cy + hy * phi.cos() * th.sin(), zb + rise * phi.sin()]
+            };
+            for i in 0..nl {
+                for j in 0..nm {
+                    let pts = if i + 1 == nl { vec![pt(i, j), pt(i, j + 1), pt(nl, 0)] } else { vec![pt(i, j), pt(i, j + 1), pt(i + 1, j + 1), pt(i + 1, j)] };
+                    polys.push(Poly { pts, color: col, cull: false, edge: false });
+                }
+            }
+            for i in [0, 4, 7] {
+                for j in 0..nm {
+                    lines.push([pt(i, j), pt(i, j + 1)]);
+                }
+            }
+            for j in (0..nm).step_by(6) {
+                for i in 0..nl {
+                    lines.push([pt(i, j), pt(i + 1, j)]);
+                }
+            }
+        }
+    }
+}
+
+/// Wall outlines drawn only where they are real edges of the union of orthogonal wall volumes:
+/// vertical edges at corners of the union of footprints, top/bottom edges where they bound it.
+/// Junctions and corners where walls overlap therefore show no seams.
+fn wall_outlines(app: &App, lines: &mut Vec<[V3; 2]>) {
     const E: f64 = 1e-3;
-    let foot: Vec<([f64; 2], [f64; 2], f64)> = doc
+    let doc = &app.doc;
+    let foot: Vec<([f64; 2], [f64; 2], f64, f64)> = doc
         .walls
         .iter()
+        .filter(|w| !w.is_diag() && visible(app, w.level))
         .map(|w| {
             let t = w.thick.to_f64() / 2.0;
-            let (s0, s1) = (w.s0().to_f64() - t, w.s0().to_f64() + w.length.to_f64() + t);
-            let (lo, hi) = if w.horizontal() {
-                let y = w.a.y.to_f64();
-                ([s0, y - t], [s1, y + t])
-            } else {
-                let x = w.a.x.to_f64();
-                ([x - t, s0], [x + t, s1])
-            };
-            (lo, hi, w.height.to_f64())
+            let q = wall_quad(w, -t, w.len_f64() + t);
+            let lo = [q.iter().map(|p| p[0]).fold(f64::MAX, f64::min), q.iter().map(|p| p[1]).fold(f64::MAX, f64::min)];
+            let hi = [q.iter().map(|p| p[0]).fold(f64::MIN, f64::max), q.iter().map(|p| p[1]).fold(f64::MIN, f64::max)];
+            let z0 = doc.z0(w.level);
+            (lo, hi, z0, z0 + w.height.to_f64())
         })
         .collect();
-    let cov = |x: f64, y: f64, z: f64| foot.iter().any(|(lo, hi, h)| *h >= z && x > lo[0] && x < hi[0] && y > lo[1] && y < hi[1]);
+    let cov = |x: f64, y: f64, z: f64| foot.iter().any(|(lo, hi, z0, z1)| *z0 <= z && *z1 >= z && x > lo[0] && x < hi[0] && y > lo[1] && y < hi[1]);
     let xs: Vec<f64> = foot.iter().flat_map(|f| [f.0[0], f.1[0]]).collect();
     let ys: Vec<f64> = foot.iter().flat_map(|f| [f.0[1], f.1[1]]).collect();
-    for (lo, hi, h) in &foot {
-        let h = *h;
+    for (lo, hi, z0, z1) in &foot {
+        let (z0, z1) = (*z0, *z1);
         let c = [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]];
         // vertical edges: keep at corners of the union (1 or 3 covered quadrants, or a diagonal pair)
         for p in c {
-            let z = h * 0.5;
+            let z = (z0 + z1) * 0.5;
             let q = [cov(p[0] + E, p[1] + E, z), cov(p[0] - E, p[1] + E, z), cov(p[0] - E, p[1] - E, z), cov(p[0] + E, p[1] - E, z)];
             let n = q.iter().filter(|b| **b).count();
             if n == 1 || n == 3 || (n == 2 && q[0] == q[2]) {
-                lines.push([[p[0], p[1], 0.0], [p[0], p[1], h]]);
+                lines.push([[p[0], p[1], z0], [p[0], p[1], z1]]);
             }
         }
         // top and bottom edges, split at other footprints' edges, kept where they bound the union
-        for (z, zt) in [(0.0, E), (h, h - E)] {
+        for (z, zt) in [(z0, z0 + E), (z1, z1 - E)] {
             for i in 0..4 {
                 let (a, b) = (c[i], c[(i + 1) % 4]);
                 let along_x = (a[1] - b[1]).abs() < 1e-12;
@@ -247,7 +389,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     let _ = up;
     let (fwd, right, up, eye) = if resp.dragged() || resp.hovered() { basis(cam) } else { (fwd, right, up, eye) };
     let focal = rect.height().min(rect.width()) as f64 * 1.1;
-    let label = format!("3D · {} walls · {} columns · drag = orbit, right-drag = pan, wheel = zoom", app.doc.walls.len(), app.doc.columns.len());
+    let label = format!("3D · {} storeys · {} walls · {} curved · {} roofs · drag = orbit, right-drag = pan, wheel = zoom", app.doc.levels.len(), app.doc.walls.len(), app.doc.curves.len(), app.doc.roofs.len());
     if let Some(gl3) = app.gl3.clone() {
         // GPU path: depth-buffered rendering via a glow paint callback
         let (flat, polys, lines) = build(app);

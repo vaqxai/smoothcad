@@ -1,7 +1,7 @@
 //! Architectural document. Every coordinate and every length is an exact k-smooth `Dim`
 //! in project units U; floats exist only for rendering and the construction export.
 
-use crate::smooth::{self, Dim, OpErr, OpOk, ProjectUnit, Q, Space};
+use crate::smooth::{self, Dim, OpErr, OpOk, ProjectUnit, Q, Space, Surd};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,7 +36,9 @@ pub struct Opening {
     pub head: Dim,
 }
 
-/// Orthogonal wall; normalised so that `a` < `b` along its axis.
+/// Straight wall. Orthogonal walls are normalised so that `a` < `b` along their axis and carry an
+/// exact `length` ∈ D_k. Diagonal walls run along a smooth slope q:p with leg unit d; their length is
+/// the surd L = d·√(p²+q²) (`diag`), exact in D_k only for Pythagorean slopes such as 4:3.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Wall {
     pub a: P2,
@@ -45,20 +47,183 @@ pub struct Wall {
     pub thick: Dim,
     pub height: Dim,
     pub openings: Vec<Opening>,
+    #[serde(default)]
+    pub level: usize,
+    #[serde(default)]
+    pub diag: Option<Diag>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Diag {
+    /// Leg unit d: Δx = d·q, Δy = d·p.
+    pub d: Dim,
+    pub q: u64,
+    pub p: u64,
+    /// L² = d²·(p²+q²), a pure group operation.
+    pub len: Surd,
 }
 
 impl Wall {
     pub fn horizontal(&self) -> bool {
-        self.a.y == self.b.y
+        self.diag.is_none() && self.a.y == self.b.y
     }
-    /// Coordinate of `a` along the wall axis.
+    pub fn is_diag(&self) -> bool {
+        self.diag.is_some()
+    }
+    /// Coordinate of `a` along the wall axis (orthogonal walls).
     pub fn s0(&self) -> &Dim {
         if self.horizontal() { &self.a.x } else { &self.a.y }
     }
+    pub fn len_f64(&self) -> f64 {
+        match &self.diag {
+            Some(d) => d.len.to_f64(),
+            None => self.length.to_f64(),
+        }
+    }
+    /// L² exactly, as a boundary rational (for fit tests).
+    pub fn len2_q(&self) -> Q {
+        match &self.diag {
+            Some(d) => d.len.sq.to_q(),
+            None => self.length.to_q().mul(&self.length.to_q()),
+        }
+    }
+    pub fn fmt_len(&self) -> String {
+        match &self.diag {
+            Some(d) => d.len.fmt(),
+            None => self.length.fmt_frac(),
+        }
+    }
+    /// Render-only frame: origin a, unit direction u (a→b), unit normal n (u rotated +90°).
+    pub fn frame(&self) -> ([f64; 2], [f64; 2], [f64; 2]) {
+        let (a, b) = (self.a.f(), self.b.f());
+        let l = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(1e-12);
+        let u = [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
+        (a, u, [-u[1], u[0]])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CurveKind {
+    Circle,
+    Arc,
+    Oval,
+}
+
+/// Curved wall on an ellipse (circle: rx = ry). Angles are fractions of a full turn on the multiplicative
+/// angular grid (n/d with n, d k-smooth): 1/8 = 45°, 1/6 = 60°, 1/5 = 72°, 1/7 … The sweep a1 − a0 is
+/// an additive op checked by the engine; arc length and area are exact multiples of π (group ops).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Curve {
+    pub kind: CurveKind,
+    pub level: usize,
+    pub c: P2,
+    pub rx: Dim,
+    pub ry: Dim,
+    /// Start angle (turns).
+    pub a0: Dim,
+    /// Sweep (turns), 1 for full circles/ovals.
+    pub sweep: Dim,
+    pub thick: Dim,
+    pub height: Dim,
+}
+
+impl Curve {
+    /// Render-only polyline of the centre line.
+    pub fn points(&self, extra: f64) -> Vec<[f64; 2]> {
+        let (cx, cy) = (self.c.x.to_f64(), self.c.y.to_f64());
+        let (rx, ry) = (self.rx.to_f64(), self.ry.to_f64());
+        let (a0, sw) = (self.a0.to_f64() * std::f64::consts::TAU, self.sweep.to_f64() * std::f64::consts::TAU);
+        let n = ((sw / std::f64::consts::TAU * 72.0).ceil() as usize).max(6);
+        (0..=n)
+            .map(|k| {
+                let th = a0 + sw * k as f64 / n as f64;
+                let (c, s) = (th.cos(), th.sin());
+                // offset along the ellipse normal (∝ (ry·cos, rx·sin))
+                let (nx, ny) = (ry * c, rx * s);
+                let nl = (nx * nx + ny * ny).sqrt().max(1e-12);
+                [cx + rx * c + extra * nx / nl, cy + ry * s + extra * ny / nl]
+            })
+            .collect()
+    }
+    pub fn closed(&self) -> bool {
+        self.sweep.cmp_value(&Dim::one()).is_eq()
+    }
+}
+
+/// Straight flight. riser = H·n⁻¹ and run = going·(n−1) are group ops (n, n−1 a Størmer pair).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Stair {
+    pub level: usize,
+    /// Start of the centre line.
+    pub at: P2,
+    /// 0: +x, 1: +y, 2: −x, 3: −y.
+    pub dir: u8,
+    pub width: Dim,
+    pub risers: u32,
+    pub riser: Dim,
+    pub going: Dim,
+    pub run: Dim,
+}
+
+impl Stair {
+    pub fn dir_v(&self) -> [f64; 2] {
+        [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]][self.dir as usize % 4]
+    }
+    /// Render-only footprint corners (start-left, start-right, end-right, end-left).
+    pub fn quad(&self) -> [[f64; 2]; 4] {
+        let u = self.dir_v();
+        let n = [-u[1], u[0]];
+        let [x, y] = self.at.f();
+        let (h, r) = (self.width.to_f64() / 2.0, self.run.to_f64());
+        [[x + n[0] * h, y + n[1] * h], [x - n[0] * h, y - n[1] * h], [x - n[0] * h + u[0] * r, y - n[1] * h + u[1] * r], [x + n[0] * h + u[0] * r, y + n[1] * h + u[1] * r]]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoofKind {
+    Flat,
+    Shed,
+    Gable,
+    Hip,
+    Dome,
+}
+
+impl RoofKind {
+    pub const ALL: [(RoofKind, &'static str); 5] = [(RoofKind::Flat, "Flat"), (RoofKind::Shed, "Shed (mono-pitch)"), (RoofKind::Gable, "Gable"), (RoofKind::Hip, "Hip / pyramid"), (RoofKind::Dome, "Dome")];
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|r| r.0 == self).map(|r| r.1).unwrap_or("")
+    }
+}
+
+/// Roof over a rectangle (centre c, half-extents hx, hy) sitting on top of `level`.
+/// Pitch = rise/run ∈ D_k; rise = pitch·run is a group op; the rafter √(run² + rise²) = run·√(1+pitch²)
+/// needs one engine addition (1 + pitch²) and is exact for Pythagorean pitches (3/4 → 5/4).
+/// A dome is the half-ellipsoid inscribed in the rectangle with rise = pitch·min(hx, hy).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Roof {
+    pub kind: RoofKind,
+    pub level: usize,
+    pub c: P2,
+    pub hx: Dim,
+    pub hy: Dim,
+    pub pitch: Dim,
+    pub rise: Dim,
+    /// Ridge parallel to x (else y). For a shed roof: the high side is +y (else +x).
+    pub ridge_x: bool,
+    pub rafter: Option<Surd>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Level {
+    pub name: String,
+    pub elevation: Dim,
+    pub height: Dim,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Column {
+    #[serde(default)]
+    pub level: usize,
     pub at: P2,
     pub diameter: Dim,
     pub height: Dim,
@@ -73,6 +238,8 @@ pub struct Guide {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Room {
+    #[serde(default)]
+    pub level: usize,
     pub name: String,
     pub min: P2,
     pub w: Dim,
@@ -105,7 +272,18 @@ pub struct Doc {
     pub columns: Vec<Column>,
     pub guides: Vec<Guide>,
     pub rooms: Vec<Room>,
+    #[serde(default)]
+    pub curves: Vec<Curve>,
+    #[serde(default)]
+    pub stairs: Vec<Stair>,
+    #[serde(default)]
+    pub roofs: Vec<Roof>,
+    #[serde(default = "default_levels")]
+    pub levels: Vec<Level>,
     pub secondary_units: Vec<(String, Dim)>,
+    /// The storey new elements are drawn on.
+    #[serde(default)]
+    pub active_level: usize,
     pub catalog: Vec<CatalogItem>,
     pub log: Vec<LogEntry>,
 }
@@ -124,6 +302,11 @@ impl Doc {
             columns: vec![],
             guides: vec![],
             rooms: vec![],
+            curves: vec![],
+            stairs: vec![],
+            roofs: vec![],
+            levels: default_levels(),
+            active_level: 0,
             catalog: default_catalog(),
             log: vec![],
         };
@@ -211,6 +394,9 @@ impl Doc {
             for o in &mut w.openings {
                 v.extend([&mut o.offset, &mut o.width, &mut o.sill, &mut o.head]);
             }
+            if let Some(dg) = &mut w.diag {
+                v.extend([&mut dg.d, &mut dg.len.sq]);
+            }
         }
         for c in &mut self.columns {
             v.extend([&mut c.at.x, &mut c.at.y, &mut c.diameter, &mut c.height]);
@@ -220,6 +406,21 @@ impl Doc {
         }
         for r in &mut self.rooms {
             v.extend([&mut r.min.x, &mut r.min.y, &mut r.w, &mut r.h]);
+        }
+        for c in &mut self.curves {
+            v.extend([&mut c.c.x, &mut c.c.y, &mut c.rx, &mut c.ry, &mut c.a0, &mut c.sweep, &mut c.thick, &mut c.height]);
+        }
+        for st in &mut self.stairs {
+            v.extend([&mut st.at.x, &mut st.at.y, &mut st.width, &mut st.riser, &mut st.going, &mut st.run]);
+        }
+        for r in &mut self.roofs {
+            v.extend([&mut r.c.x, &mut r.c.y, &mut r.hx, &mut r.hy, &mut r.pitch, &mut r.rise]);
+            if let Some(rf) = &mut r.rafter {
+                v.push(&mut rf.sq);
+            }
+        }
+        for l in &mut self.levels {
+            v.extend([&mut l.elevation, &mut l.height]);
         }
         for (_, d) in &mut self.secondary_units {
             v.push(d);
@@ -254,7 +455,7 @@ impl Doc {
             return Err("zero-length wall".into());
         }
         let n = self.space.n();
-        let mut w = Wall { a, b, length, thick, height, openings: vec![] };
+        let mut w = Wall { a, b, length, thick, height, openings: vec![], level: self.active_level, diag: None };
         for d in [&mut w.a.x, &mut w.a.y, &mut w.b.x, &mut w.b.y, &mut w.length, &mut w.thick, &mut w.height] {
             d.embed(n);
         }
@@ -275,7 +476,7 @@ impl Doc {
         for i in 0..4 {
             self.add_wall(c[i].clone(), c[(i + 1) % 4].clone(), thick.clone(), height.clone())?;
         }
-        self.rooms.push(Room { name, min: P2::new(x0, y0), w, h });
+        self.rooms.push(Room { level: self.active_level, name, min: P2::new(x0, y0), w, h });
         Ok(())
     }
 
@@ -339,17 +540,224 @@ impl Doc {
         let head_mm = Q::parse(&item.sill_mm).ok_or("bad sill")?.add(&Q::parse(&item.height_mm).ok_or("bad height")?);
         let (head, _) = self.snap_mm(&head_mm.to_string()).ok_or("bad head")?;
         let wall = self.walls.get(wi).ok_or("no wall")?.clone();
-        // offset = |s − s0|; Proportional Snap moves the position if the difference leaves D_k
-        let (offset, _) = self.combine_snap("Opening offset", wall.s0(), s, true).ok_or("offset rejected")?;
-        // a fit test is a comparison, not a stored dimension: compare exactly in Q, no closure in D_k needed
+        // orthogonal: offset = |s − s0| through the engine (Proportional Snap moves it if it leaves D_k);
+        // diagonal: `s` already is the offset along the wall, a node of the multiplicative grid
+        let offset = if wall.is_diag() { s.clone() } else { self.combine_snap("Opening offset", wall.s0(), s, true).ok_or("offset rejected")?.0 };
+        // a fit test is a comparison, not a stored dimension: compare exactly in Q (squared, so that
+        // surd lengths of diagonal walls compare exactly too), no closure in D_k needed
         let end = offset.to_q().add(&w.to_q());
-        if wall.length.to_q().lt(&end) || head.cmp_value(&wall.height).is_gt() {
+        if wall.len2_q().lt(&end.mul(&end)) || head.cmp_value(&wall.height).is_gt() {
             return Err("opening does not fit into the wall".into());
         }
         self.push_log(true, format!("Catalogue {} snapped", item.name), vec![format!("width {} mm → {} U (snap error {:.2} mm)", item.width_mm, w.fmt_frac(), e_w)]);
         self.walls[wi].openings.push(Opening { kind: item.kind, name: item.name.clone(), offset, width: w, sill, head });
         self.embed_all();
         Ok(())
+    }
+
+    // ───────────── storeys
+
+    pub fn level(&self, i: usize) -> &Level {
+        &self.levels[i.min(self.levels.len() - 1)]
+    }
+    /// Render-only elevation of a storey's floor.
+    pub fn z0(&self, i: usize) -> f64 {
+        self.level(i).elevation.to_f64()
+    }
+    /// Render-only elevation of a storey's ceiling (where its roofs sit).
+    pub fn z1(&self, i: usize) -> f64 {
+        let l = self.level(i);
+        l.elevation.to_f64() + l.height.to_f64()
+    }
+
+    /// New storey on top: elevation = elevation_top + height_top (an engine addition).
+    pub fn add_level(&mut self, height: Dim) -> Result<usize, String> {
+        let top = self.levels.last().cloned().ok_or("no levels")?;
+        let n = self.levels.len();
+        let el = self.combine_commit(&format!("Storey {n} elevation = {} + {}", top.elevation.fmt_frac(), top.height.fmt_frac()), &top.elevation, &top.height, false).map_err(|e| e.reason)?.result;
+        let name = match n {
+            1 => "First floor".to_string(),
+            2 => "Second floor".to_string(),
+            _ => format!("Floor {n}"),
+        };
+        self.levels.push(Level { name, elevation: el, height });
+        self.embed_all();
+        Ok(n)
+    }
+
+    // ───────────── diagonals
+
+    /// Diagonal wall from `a` along slope q:p (x-leg : y-leg) with leg unit d, towards signs (sx, sy).
+    /// b = a ± (d·q, d·p): two engine additions; L² = d²·(p²+q²) is a group op.
+    pub fn add_wall_diag(&mut self, a: P2, d: &Dim, q: u64, p: u64, sx: bool, sy: bool, thick: Dim, height: Dim) -> Result<usize, String> {
+        let (dx, dy) = (d.mul(&Dim::int(q)), d.mul(&Dim::int(p)));
+        // a subtraction gives |x − y|: refuse to cross the origin of the plot
+        if (!sx && a.x.cmp_value(&dx).is_lt()) || (!sy && a.y.cmp_value(&dy).is_lt()) {
+            return Err("diagonal would leave the plot".into());
+        }
+        let bx = self.combine_commit(&format!("Diagonal end x = a.x {} {}·{q}", if sx { "+" } else { "−" }, d.fmt_frac()), &a.x, &dx, !sx).map_err(|e| e.reason)?.result;
+        let by = self.combine_commit(&format!("Diagonal end y = a.y {} {}·{p}", if sy { "+" } else { "−" }, d.fmt_frac()), &a.y, &dy, !sy).map_err(|e| e.reason)?.result;
+        let norm = Dim::int(p * p + q * q);
+        let len = Surd { sq: d.mul(d).mul(&norm) };
+        self.push_log(true, format!("Diagonal length L = {} U", len.fmt()), vec![
+            format!("slope {q}:{p}, θ = {:.3}°", (p as f64).atan2(q as f64).to_degrees()),
+            format!("L² = d²·({p}²+{q}²) = {}·{} = {} (group op, always exact)", d.mul(d).fmt_frac(), norm.fmt_factors(), len.sq.fmt_factors()),
+            match len.exact() {
+                Some(e) => format!("all exponents even → L = {} U ∈ D_k (Pythagorean direction)", e.fmt_frac()),
+                None => format!("L = {} U: half-integer exponents (½·Z^n), exact as a surd; Ψ rounds it only at output ({:.4} U)", len.fmt(), len.to_f64()),
+            },
+        ]);
+        let length = len.exact().unwrap_or(Dim::Zero);
+        let n = self.space.n();
+        let mut w = Wall { a, b: P2::new(bx, by), length, thick, height, openings: vec![], level: self.active_level, diag: Some(Diag { d: d.clone(), q, p, len }) };
+        for x in [&mut w.a.x, &mut w.a.y, &mut w.b.x, &mut w.b.y, &mut w.length, &mut w.thick, &mut w.height] {
+            x.embed(n);
+        }
+        self.walls.push(w);
+        self.embed_all();
+        Ok(self.walls.len() - 1)
+    }
+
+    // ───────────── curves
+
+    /// Circle / oval / arc. For arcs, `a1` is the end angle (turns); the sweep a1 − a0 is an engine op.
+    pub fn add_curve(&mut self, kind: CurveKind, c: P2, rx: Dim, ry: Dim, a0: Dim, a1: Dim, thick: Dim, height: Dim) -> Result<usize, String> {
+        if rx.is_zero() || ry.is_zero() {
+            return Err("zero radius".into());
+        }
+        let (a0, sweep) = if kind == CurveKind::Arc {
+            // wrap: a1 < a0 → a1 + 1 turn
+            let a1 = if a1.cmp_value(&a0).is_le() { self.combine_commit("Arc end + 1 turn", &a1, &Dim::one(), false).map_err(|e| e.reason)?.result } else { a1 };
+            let sw = self.combine_commit("Arc sweep a1 − a0", &a1, &a0, true).map_err(|e| e.reason)?.result;
+            if sw.is_zero() {
+                return Err("zero sweep".into());
+            }
+            (a0, sw)
+        } else {
+            (Dim::Zero, Dim::one())
+        };
+        let len = Dim::int(2).mul(&rx).mul(&sweep);
+        self.push_log(true, format!("{kind:?} r = {} U{}", rx.fmt_frac(), if rx != ry { format!(" × {} U", ry.fmt_frac()) } else { String::new() }), vec![
+            format!("centre ({}, {}), angles on the multiplicative angular grid: a0 = {} turn, sweep = {} turn = {:.3}°", c.x.fmt_frac(), c.y.fmt_frac(), a0.fmt_frac(), sweep.fmt_frac(), sweep.to_f64() * 360.0),
+            if rx == ry { format!("arc length = π·2r·sweep = π·{} U (group op; π stays symbolic)", len.fmt_frac()) } else { format!("proportion rx:ry = {} = {} (group op)", rx.div(&ry).fmt_frac(), rx.div(&ry).fmt_factors()) },
+            format!("enclosed area = π·rx·ry·sweep = π·{} U²", rx.mul(&ry).mul(&sweep).fmt_frac()),
+        ]);
+        let n = self.space.n();
+        let mut cv = Curve { kind, level: self.active_level, c, rx, ry, a0, sweep, thick, height };
+        for x in [&mut cv.c.x, &mut cv.c.y, &mut cv.rx, &mut cv.ry, &mut cv.a0, &mut cv.sweep, &mut cv.thick, &mut cv.height] {
+            x.embed(n);
+        }
+        self.curves.push(cv);
+        Ok(self.curves.len() - 1)
+    }
+
+    // ───────────── stairs
+
+    /// Plan a straight flight up to the next storey without changing the document. `risers = 0` chooses
+    /// n automatically: the Størmer pair (n, n−1 both k-smooth) whose riser is closest to 175 mm; the
+    /// going follows Blondel 2r + g = 630 mm. Returns (n, riser, going, run, required k, trace).
+    pub fn stair_plan(&self, risers: u32) -> Result<(u64, Dim, Dim, Dim, u32, Vec<String>), String> {
+        let h = self.level(self.active_level).height.clone();
+        let um = self.unit.unit_m_f64();
+        let mm = |d: &Dim| d.to_f64() * um * 1000.0;
+        let cands = smooth::stormer(self.space.k, 3, 60);
+        let n = if risers >= 2 {
+            risers as u64
+        } else {
+            *cands.iter().min_by(|a, b| (mm(&h) / **a as f64 - 175.0).abs().total_cmp(&(mm(&h) / **b as f64 - 175.0).abs())).ok_or("no Størmer pair")?
+        };
+        let (nd, k1) = self.space.admit_q(&Q::int(n as i64))?;
+        let (nd1, k2) = self.space.admit_q(&Q::int(n as i64 - 1))?;
+        let riser = h.div(&nd);
+        let r_mm = mm(&riser);
+        let g_mm = 630.0 - 2.0 * r_mm;
+        let (going, eps) = self.snap_mm(&format!("{g_mm:.1}")).ok_or("going")?;
+        let run = going.mul(&nd1);
+        let tr = vec![
+            format!("Størmer pairs (n, n−1 both {}-smooth) ≤ 60: {:?}", self.space.k, cands),
+            format!("riser = H·n⁻¹ = {} · {n}⁻¹ = {} U = {r_mm:.1} mm (group op)", h.fmt_frac(), riser.fmt_frac()),
+            format!("Blondel 2r + g = 630 mm → g = {g_mm:.1} mm → snapped going {} U (ε {eps:.2} mm)", going.fmt_frac()),
+            format!("run = going·(n−1) = {}·{} = {} U = {} (group op)", going.fmt_frac(), n - 1, run.fmt_frac(), self.unit.fmt_mm(&run)),
+        ];
+        Ok((n, riser, going, run, k1.max(k2), tr))
+    }
+
+    pub fn add_stair(&mut self, at: P2, dir: u8, width: Dim, risers: u32) -> Result<usize, String> {
+        let (n, riser, going, run, k, tr) = self.stair_plan(risers)?;
+        if self.space.upgrade(k)? > 0 {
+            self.embed_all();
+        }
+        self.push_log(true, format!("Stair: {n} risers × {} U", riser.fmt_frac()), tr);
+        let nn = self.space.n();
+        let mut st = Stair { level: self.active_level, at, dir, width, risers: n as u32, riser, going, run };
+        for x in [&mut st.at.x, &mut st.at.y, &mut st.width, &mut st.riser, &mut st.going, &mut st.run] {
+            x.embed(nn);
+        }
+        self.stairs.push(st);
+        Ok(self.stairs.len() - 1)
+    }
+
+    // ───────────── roofs
+
+    pub fn add_roof(&mut self, kind: RoofKind, c: P2, hx: Dim, hy: Dim, pitch: Dim, level: usize) -> Result<usize, String> {
+        if hx.is_zero() || hy.is_zero() {
+            return Err("degenerate roof".into());
+        }
+        let ridge_x = hx.cmp_value(&hy).is_ge();
+        let short = if ridge_x { hy.clone() } else { hx.clone() };
+        let mut tr = vec![];
+        let (run, rise) = match kind {
+            RoofKind::Flat => (Dim::Zero, Dim::Zero),
+            // the shed rises over the full short span
+            RoofKind::Shed => (short.mul(&Dim::int(2)), pitch.mul(&short).mul(&Dim::int(2))),
+            RoofKind::Gable | RoofKind::Hip | RoofKind::Dome => (short.clone(), pitch.mul(&short)),
+        };
+        if kind != RoofKind::Flat {
+            tr.push(format!("pitch = {} ({:.2}°), run = {} U, rise = pitch·run = {} U = {} (group op)", pitch.fmt_frac(), pitch.to_f64().atan().to_degrees(), run.fmt_frac(), rise.fmt_frac(), self.unit.fmt_mm(&rise)));
+        }
+        if kind == RoofKind::Hip {
+            let long = if ridge_x { &hx } else { &hy };
+            match self.space.combine(long, &short, true) {
+                Ok(ok) => tr.push(format!("ridge half-length = {} − {} = {} U{}", long.fmt_frac(), short.fmt_frac(), ok.result.fmt_frac(), if ok.result.is_zero() { " → pyramid" } else { "" })),
+                Err(e) => tr.push(format!("ridge half-length ∉ D_k ({})", e.reason)),
+            }
+        }
+        let mut rafter = None;
+        if matches!(kind, RoofKind::Shed | RoofKind::Gable | RoofKind::Hip) {
+            // rafter = run·√(1 + pitch²): one engine addition
+            match self.space.combine(&Dim::one(), &pitch.mul(&pitch), false) {
+                Ok(ok) if ok.new_k <= self.space.k => {
+                    let s1 = ok.result.fmt_frac();
+                    let r = Surd { sq: ok.result }.mul(&run);
+                    tr.push(format!("rafter = run·√(1 + pitch²) = {}·√({s1}) = {} U{}", run.fmt_frac(), r.fmt(), if r.exact().is_some() { " — Pythagorean pitch, exact in D_k" } else { " (surd)" }));
+                    rafter = Some(r);
+                }
+                _ => tr.push(format!("1 + pitch² = 1 + {} ∉ D_{}: the rafter has no exact length here (Ψ only: {:.4} U)", pitch.mul(&pitch).fmt_frac(), self.space.k, run.to_f64() * (1.0 + pitch.to_f64().powi(2)).sqrt())),
+            }
+        }
+        if kind == RoofKind::Dome {
+            tr.push(format!("half-ellipsoid over the inscribed ellipse {} × {} U, rise = pitch·min(hx, hy)", hx.fmt_frac(), hy.fmt_frac()));
+        }
+        self.push_log(true, format!("{} roof over storey {level}", kind.name()), tr);
+        let n = self.space.n();
+        let mut r = Roof { kind, level, c, hx, hy, pitch, rise, ridge_x, rafter };
+        for x in [&mut r.c.x, &mut r.c.y, &mut r.hx, &mut r.hy, &mut r.pitch, &mut r.rise] {
+            x.embed(n);
+        }
+        self.roofs.push(r);
+        Ok(self.roofs.len() - 1)
+    }
+
+    /// Roof over the rectangle p–q: half-extents |q − p|·2⁻¹ (engine op + group op), centre p + h (engine op).
+    pub fn add_roof_rect(&mut self, kind: RoofKind, p: &P2, q: &P2, pitch: Dim, level: usize) -> Result<usize, String> {
+        let (x0, x1) = if p.x.cmp_value(&q.x).is_le() { (&p.x, &q.x) } else { (&q.x, &p.x) };
+        let (y0, y1) = if p.y.cmp_value(&q.y).is_le() { (&p.y, &q.y) } else { (&q.y, &p.y) };
+        let half = Dim::frac(1, 2);
+        let hx = self.combine_commit("Roof width", x1, x0, true).map_err(|e| e.reason)?.result.mul(&half);
+        let hy = self.combine_commit("Roof depth", y1, y0, true).map_err(|e| e.reason)?.result.mul(&half);
+        let cx = self.combine_commit("Roof centre x", x0, &hx, false).map_err(|e| e.reason)?.result;
+        let cy = self.combine_commit("Roof centre y", y0, &hy, false).map_err(|e| e.reason)?.result;
+        self.add_roof(kind, P2::new(cx, cy), hx, hy, pitch, level)
     }
 
     /// Integer coordinates for the §6.3 projection.
@@ -372,7 +780,7 @@ impl Doc {
         }
         // portico: 4 columns, 3 intercolumniations (odd — no column on the main axis)
         for k in 0..4u64 {
-            d.columns.push(Column { at: P2::new(i(120 + 120 * k), i(30)), diameter: i(3), height: h.clone() });
+            d.columns.push(Column { level: 0, at: P2::new(i(120 + 120 * k), i(30)), diameter: i(3), height: h.clone() });
         }
         let cat = d.catalog.clone();
         let _ = d.add_opening(0, &i(300), &cat[0]);
@@ -382,9 +790,34 @@ impl Doc {
         for x in [150, 270, 400] {
             let _ = d.add_opening(2, &i(x), &cat[2]);
         }
+        // wing walls: two diagonals on the Pythagorean slope 3:4 (leg unit 15 → L = 75 exactly)
+        let _ = d.add_wall_diag(P2::new(i(120), i(60)), &i(15), 3, 4, false, false, t.clone(), Dim::int(12));
+        let _ = d.add_wall_diag(P2::new(i(480), i(60)), &i(15), 3, 4, true, false, t.clone(), Dim::int(12));
+        // apse: half circle behind the hall, rotunda east of it, oval garden basin to the west
+        let _ = d.add_curve(CurveKind::Arc, P2::new(i(300), i(240)), i(60), i(60), Dim::Zero, Dim::frac(1, 2), t.clone(), h.clone());
+        let _ = d.add_curve(CurveKind::Circle, P2::new(i(560), i(150)), i(45), i(45), Dim::Zero, Dim::one(), t.clone(), h.clone());
+        let _ = d.add_curve(CurveKind::Oval, P2::new(i(60), i(150)), i(36), i(64), Dim::Zero, Dim::one(), Dim::one(), i(3));
+        // stair from the hall up to the roof terrace
+        let _ = d.add_stair(P2::new(i(135), i(70)), 1, Dim::frac(15, 2), 0);
+        // first floor: a smaller room on the terrace
+        if let Ok(l1) = d.add_level(Dim::int(21)) {
+            d.active_level = l1;
+            let _ = d.add_room(P2::new(i(180), i(90)), P2::new(i(420), i(210)), t.clone(), Dim::int(21), "Loggia".into());
+            let _ = d.add_opening(8, &i(240), &cat[2]);
+            let _ = d.add_opening(8, &i(360), &cat[2]);
+            let _ = d.add_roof(RoofKind::Hip, P2::new(i(300), i(150)), i(120), i(60), Dim::frac(1, 2), l1);
+            d.active_level = 0;
+        }
+        let _ = d.add_roof(RoofKind::Flat, P2::new(i(300), i(150)), i(180), i(90), Dim::one(), 0);
+        let _ = d.add_roof(RoofKind::Dome, P2::new(i(560), i(150)), i(45), i(45), Dim::one(), 0);
+        let _ = d.add_roof(RoofKind::Gable, P2::new(i(300), i(40)), i(180), i(20), Dim::frac(3, 4), 0);
         d.embed_all();
         d
     }
+}
+
+pub fn default_levels() -> Vec<Level> {
+    vec![Level { name: "Ground floor".into(), elevation: Dim::Zero, height: Dim::int(24) }]
 }
 
 pub fn default_catalog() -> Vec<CatalogItem> {
@@ -413,9 +846,15 @@ mod tests {
         }
         println!("k={} penalty={} walls={} guides={} openings={}", d.space.k, d.space.total_penalty, d.walls.len(), d.guides.len(), d.walls.iter().map(|w| w.openings.len()).sum::<usize>());
         println!("M = {}", d.lcm_m().fmt_frac());
-        assert_eq!(d.walls.len(), 6);
-        assert_eq!(d.rooms.len(), 1);
-        assert_eq!(d.walls.iter().map(|w| w.openings.len()).sum::<usize>(), 8);
+        assert_eq!(d.walls.len(), 12);
+        assert_eq!(d.rooms.len(), 2);
+        assert_eq!(d.walls.iter().map(|w| w.openings.len()).sum::<usize>(), 10);
+        assert_eq!((d.curves.len(), d.stairs.len(), d.roofs.len(), d.levels.len()), (3, 1, 4, 2));
+        let diags: Vec<_> = d.walls.iter().filter(|w| w.is_diag()).collect();
+        assert_eq!(diags.len(), 2);
+        assert!(diags.iter().all(|w| w.length.cmp_value(&Dim::int(75)).is_eq()), "3:4:5 diagonals are exact");
+        assert_eq!(d.stairs[0].risers, 21);
+        assert_eq!(d.roofs[3].rafter.as_ref().and_then(|r| r.exact()), Some(Dim::int(25)));
         assert_eq!(d.space.k, 7, "the sample must stay in the clean 7-smooth space");
         assert!(!d.plot_depth.is_zero(), "plot depth must snap into D_k");
         assert!((d.plot_depth.to_f64() - 352.2757).abs() < 0.6, "depth {}", d.plot_depth.fmt_frac());

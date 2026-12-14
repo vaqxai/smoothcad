@@ -1,5 +1,5 @@
 use crate::export;
-use crate::model::{Doc, OpeningKind, P2};
+use crate::model::{CurveKind, Doc, OpeningKind, P2, RoofKind};
 use crate::smooth::{self, Dim, Q, SUnitTable};
 use crate::view2d::Cam2;
 use crate::view3d::Cam3;
@@ -15,14 +15,24 @@ pub enum Tool {
     Divide,
     Guide,
     Measure,
+    Arc,
+    Circle,
+    Oval,
+    Stair,
+    Roof,
 }
 
 impl Tool {
-    pub const ALL: [(Tool, &'static str, &'static str); 8] = [
+    pub const ALL: [(Tool, &'static str, &'static str); 13] = [
         (Tool::Select, "⬉ Select", "S"),
-        (Tool::Wall, "▬ Wall", "W"),
+        (Tool::Wall, "╱ Wall", "W"),
         (Tool::Room, "▭ Room", "R"),
         (Tool::Column, "● Column", "C"),
+        (Tool::Arc, "◠ Arc", "A"),
+        (Tool::Circle, "○ Circle", "I"),
+        (Tool::Oval, "◯ Oval", "V"),
+        (Tool::Stair, "☰ Stair", "T"),
+        (Tool::Roof, "▲ Roof", "F"),
         (Tool::Opening, "⊓ Opening", "O"),
         (Tool::Divide, "÷ Divide", "D"),
         (Tool::Guide, "┆ Guide", "G"),
@@ -43,6 +53,9 @@ pub enum Sel {
     Column(usize),
     Guide(usize),
     Room(usize),
+    Curve(usize),
+    Stair(usize),
+    Roof(usize),
 }
 
 pub struct Settings {
@@ -54,6 +67,12 @@ pub struct Settings {
     pub catalog_idx: usize,
     pub allow_penalty: bool,
     pub max_den: u64,
+    pub roof_kind: RoofKind,
+    pub pitch: Dim,
+    pub stair_w: Dim,
+    pub stair_risers: u32,
+    /// 3D: show storeys above the active one.
+    pub show_upper: bool,
 }
 
 pub struct Calc {
@@ -79,6 +98,8 @@ pub struct App {
     pub cam2: Cam2,
     pub cam3: Cam3,
     pub pending: Option<P2>,
+    /// Arc tool: radius and start angle after the second click.
+    pub arc: Option<(Dim, Dim)>,
     pub sel: Option<Sel>,
     pub st: Settings,
     pub calc: Calc,
@@ -90,7 +111,7 @@ pub struct App {
     pub gl3: Option<std::sync::Arc<std::sync::Mutex<crate::gl3d::Gl3>>>,
 }
 
-const KEY: &str = "smoothcad_doc_v1";
+const KEY: &str = "smoothcad_doc_v2";
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -109,8 +130,9 @@ impl App {
             cam2: Cam2::default(),
             cam3: Cam3::default(),
             pending: None,
+            arc: None,
             sel: None,
-            st: Settings { thick: Dim::frac(3, 2), height: Dim::int(24), col_d: Dim::int(3), divide_n: 3, vertical: true, catalog_idx: 0, allow_penalty: false, max_den: 12 },
+            st: Settings { thick: Dim::frac(3, 2), height: Dim::int(24), col_d: Dim::int(3), divide_n: 3, vertical: true, catalog_idx: 0, allow_penalty: false, max_den: 12, roof_kind: RoofKind::Gable, pitch: Dim::frac(3, 4), stair_w: Dim::frac(15, 2), stair_risers: 0, show_upper: true },
             calc: Calc { current: total, input: String::new(), out: vec![] },
             status: "Ready".into(),
             show_schedule: false,
@@ -224,6 +246,8 @@ impl App {
                     }
                 });
                 ui.separator();
+                self.levels_ui(ui);
+                ui.separator();
                 ui.label(RichText::new("Tool options").strong());
                 let units = self.doc.secondary_units.clone();
                 dim_picker(ui, "Wall thickness", &mut self.st.thick, &units, &self.doc);
@@ -248,6 +272,34 @@ impl App {
                     });
                 });
                 ui.horizontal(|ui| {
+                    ui.label("Roof");
+                    egui::ComboBox::from_id_salt("roofkind").selected_text(self.st.roof_kind.name()).show_ui(ui, |ui| {
+                        for (k, n) in RoofKind::ALL {
+                            ui.selectable_value(&mut self.st.roof_kind, k, n);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Pitch rise:run");
+                    let cur = self.st.pitch.clone();
+                    egui::ComboBox::from_id_salt("pitch").selected_text(format!("{} ({:.1}°)", cur.fmt_frac(), cur.to_f64().atan().to_degrees())).show_ui(ui, |ui| {
+                        for (q, p) in crate::view2d::wall_slopes(self.doc.space.k) {
+                            let d = Dim::frac(p, q);
+                            let n = p * p + q * q;
+                            let r = (n as f64).sqrt().round() as u64;
+                            let tag = if r * r == n { "  exact rafter" } else { "" };
+                            if ui.selectable_label(cur == d, format!("{p}/{q}  {:.1}°{tag}", (p as f64).atan2(q as f64).to_degrees())).clicked() {
+                                self.st.pitch = d;
+                            }
+                        }
+                    }).response.on_hover_text("Slopes p/q whose rafter factor √(p²+q²)/q stays in the smooth world; Pythagorean ones (3/4, 7/24…) give exact rafters. A dome uses rise = pitch·radius (1 = hemisphere).");
+                });
+                dim_picker(ui, "Stair width", &mut self.st.stair_w, &units, &self.doc);
+                ui.horizontal(|ui| {
+                    ui.label("Stair risers");
+                    ui.add(egui::DragValue::new(&mut self.st.stair_risers).range(0..=60).custom_formatter(|v, _| if v < 2.0 { "auto (Størmer)".into() } else { format!("{v}") }));
+                });
+                ui.horizontal(|ui| {
                     ui.label("Snap grid max denominator");
                     ui.add(egui::DragValue::new(&mut self.st.max_den).range(1..=60));
                 });
@@ -258,6 +310,39 @@ impl App {
                 self.calculator_ui(ui);
             });
         });
+    }
+
+    fn levels_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("≡ Storeys").strong());
+        let n = self.doc.levels.len();
+        for i in (0..n).rev() {
+            let l = self.doc.levels[i].clone();
+            ui.horizontal(|ui| {
+                if ui.selectable_label(self.doc.active_level == i, format!("{i} · {}", l.name)).clicked() {
+                    self.doc.active_level = i;
+                    self.sel = None;
+                    self.pending = None;
+                }
+                ui.label(RichText::new(format!("+{} U, h {} U", l.elevation.fmt_frac(), l.height.fmt_frac())).small().weak()).on_hover_text(format!("elevation {} · storey height {}", self.doc.unit.fmt_mm(&l.elevation), self.doc.unit.fmt_mm(&l.height)));
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.button("+ Storey").on_hover_text("New storey on top: elevation = top elevation + top height (engine addition); its height is the current wall height").clicked() {
+                self.checkpoint();
+                match self.doc.add_level(self.st.height.clone()) {
+                    Ok(i) => self.doc.active_level = i,
+                    Err(e) => self.status = format!("✖ {e}"),
+                }
+            }
+            let top = n - 1;
+            let empty = !self.doc.walls.iter().any(|w| w.level == top) && !self.doc.curves.iter().any(|c| c.level == top) && !self.doc.rooms.iter().any(|r| r.level == top) && !self.doc.stairs.iter().any(|s| s.level == top) && !self.doc.roofs.iter().any(|r| r.level == top) && !self.doc.columns.iter().any(|c| c.level == top);
+            if ui.add_enabled(n > 1 && empty, egui::Button::new("− Remove top")).on_hover_text("Only an empty top storey can be removed").clicked() {
+                self.checkpoint();
+                self.doc.levels.pop();
+                self.doc.active_level = self.doc.active_level.min(self.doc.levels.len() - 1);
+            }
+        });
+        ui.checkbox(&mut self.st.show_upper, "3D: show storeys above the active one");
     }
 
     fn catalog_ui(&mut self, ui: &mut egui::Ui) {
@@ -430,16 +515,41 @@ impl App {
         match sel {
             Sel::Wall(i) => {
                 let Some(w) = self.doc.walls.get(i).cloned() else { return };
-                ui.label(RichText::new(format!("Wall #{i} ({})", if w.horizontal() { "horizontal" } else { "vertical" })).strong());
+                let kind = match &w.diag {
+                    Some(d) => format!("diagonal {}:{}, {:.2}°", d.q, d.p, (d.p as f64).atan2(d.q as f64).to_degrees()),
+                    None if w.horizontal() => "horizontal".into(),
+                    None => "vertical".into(),
+                };
+                ui.label(RichText::new(format!("Wall #{i} ({kind}) · storey {}", w.level)).strong());
                 egui::Grid::new("insp").striped(true).show(ui, |ui| {
                     row(ui, "a.x", &w.a.x, &self.doc);
                     row(ui, "a.y", &w.a.y, &self.doc);
-                    row(ui, "length", &w.length, &self.doc);
+                    if let Some(d) = &w.diag {
+                        row(ui, "b.x", &w.b.x, &self.doc);
+                        row(ui, "b.y", &w.b.y, &self.doc);
+                        row(ui, "leg unit d", &d.d, &self.doc);
+                        ui.label("length²");
+                        ui.label(RichText::new(format!("{} U² = d²·({}²+{}²) = {}", d.len.sq.fmt_frac(), d.p, d.q, d.len.sq.fmt_factors())).monospace());
+                        ui.end_row();
+                        ui.label("length");
+                        ui.label(RichText::new(match d.len.exact() {
+                            Some(e) => format!("{} U ∈ D_k (Pythagorean)", e.fmt_frac()),
+                            None => format!("{} U ≈ {:.0} mm (surd, ½·Zⁿ)", d.len.fmt(), d.len.to_f64() * self.doc.unit.unit_m_f64() * 1000.0),
+                        }).monospace());
+                        ui.end_row();
+                    } else {
+                        row(ui, "length", &w.length, &self.doc);
+                    }
                     row(ui, "thickness", &w.thick, &self.doc);
                     row(ui, "height", &w.height, &self.doc);
-                    let area = w.length.mul(&w.height);
                     ui.label("face area");
-                    ui.label(RichText::new(format!("{} U² = {:.3} m²", area.fmt_frac(), area.to_f64() * self.doc.unit.unit_m_f64().powi(2))).monospace());
+                    match &w.diag {
+                        Some(d) => ui.label(RichText::new(format!("{} U²", d.len.mul(&w.height).fmt())).monospace()),
+                        None => {
+                            let area = w.length.mul(&w.height);
+                            ui.label(RichText::new(format!("{} U² = {:.3} m²", area.fmt_frac(), area.to_f64() * self.doc.unit.unit_m_f64().powi(2))).monospace())
+                        }
+                    };
                     ui.end_row();
                 });
                 for (oi, o) in w.openings.iter().enumerate() {
@@ -452,7 +562,7 @@ impl App {
                         });
                     });
                 }
-                ui.horizontal(|ui| {
+                if !w.is_diag() { ui.horizontal(|ui| {
                     if ui.button("÷ Divide wall").on_hover_text("Guides at length/n (multiplicative, exact)").clicked() {
                         self.checkpoint();
                         let (s0, s1) = if w.horizontal() { (w.a.x.clone(), w.b.x.clone()) } else { (w.a.y.clone(), w.b.y.clone()) };
@@ -461,6 +571,97 @@ impl App {
                     if ui.button("→ calculator").clicked() {
                         self.calc.current = w.length.clone();
                     }
+                }); }
+            }
+            Sel::Curve(i) => {
+                let Some(c) = self.doc.curves.get(i).cloned() else { return };
+                ui.label(RichText::new(format!("{} #{i} · storey {}", match c.kind { CurveKind::Circle => "Circular wall", CurveKind::Arc => "Arc wall", CurveKind::Oval => "Oval wall" }, c.level)).strong());
+                egui::Grid::new("insp").striped(true).show(ui, |ui| {
+                    row(ui, "centre x", &c.c.x, &self.doc);
+                    row(ui, "centre y", &c.c.y, &self.doc);
+                    if c.kind == CurveKind::Oval {
+                        row(ui, "rx", &c.rx, &self.doc);
+                        row(ui, "ry", &c.ry, &self.doc);
+                        let r = c.rx.div(&c.ry);
+                        ui.label("proportion rx:ry");
+                        ui.label(RichText::new(format!("{} ({})", r.fmt_frac(), r.fmt_factors())).monospace());
+                        ui.end_row();
+                    } else {
+                        row(ui, "radius", &c.rx, &self.doc);
+                    }
+                    if c.kind == CurveKind::Arc {
+                        ui.label("start · sweep");
+                        ui.label(RichText::new(format!("{} turn ({:.2}°) · {} turn ({:.2}°)", c.a0.fmt_frac(), c.a0.to_f64() * 360.0, c.sweep.fmt_frac(), c.sweep.to_f64() * 360.0)).monospace());
+                        ui.end_row();
+                    }
+                    if c.kind != CurveKind::Oval {
+                        let l = Dim::int(2).mul(&c.rx).mul(&c.sweep);
+                        ui.label("centre-line length");
+                        ui.label(RichText::new(format!("π·{} U ≈ {:.0} mm", l.fmt_frac(), l.to_f64() * std::f64::consts::PI * self.doc.unit.unit_m_f64() * 1000.0)).monospace());
+                        ui.end_row();
+                    }
+                    let a = c.rx.mul(&c.ry).mul(&c.sweep);
+                    ui.label(if c.kind == CurveKind::Arc { "sector area" } else { "enclosed area" });
+                    ui.label(RichText::new(format!("π·{} U² ≈ {:.2} m²", a.fmt_frac(), a.to_f64() * std::f64::consts::PI * self.doc.unit.unit_m_f64().powi(2))).monospace());
+                    ui.end_row();
+                    row(ui, "thickness", &c.thick, &self.doc);
+                    row(ui, "height", &c.height, &self.doc);
+                });
+                ui.label(RichText::new("π never enters the space: lengths and areas are exact multiples of π (group ops); only Ψ multiplies by π at output.").small().weak());
+                if c.kind != CurveKind::Arc && ui.button("◓ Dome over this").on_hover_text("Dome roof on top of this wall's storey (rise = pitch·radius)").clicked() {
+                    self.checkpoint();
+                    if let Err(e) = self.doc.add_roof(RoofKind::Dome, c.c.clone(), c.rx.clone(), c.ry.clone(), self.st.pitch.clone(), c.level) {
+                        self.status = format!("✖ {e}");
+                    }
+                }
+            }
+            Sel::Stair(i) => {
+                let Some(st) = self.doc.stairs.get(i).cloned() else { return };
+                ui.label(RichText::new(format!("Stair #{i}: {} risers · storey {} → {}", st.risers, st.level, st.level + 1)).strong());
+                egui::Grid::new("insp").striped(true).show(ui, |ui| {
+                    row(ui, "start x", &st.at.x, &self.doc);
+                    row(ui, "start y", &st.at.y, &self.doc);
+                    row(ui, "riser = H·n⁻¹", &st.riser, &self.doc);
+                    row(ui, "going", &st.going, &self.doc);
+                    row(ui, "run = g·(n−1)", &st.run, &self.doc);
+                    row(ui, "width", &st.width, &self.doc);
+                    let um = self.doc.unit.unit_m_f64() * 1000.0;
+                    ui.label("Blondel 2r + g");
+                    ui.label(RichText::new(format!("{:.1} mm (target 600–650)", (2.0 * st.riser.to_f64() + st.going.to_f64()) * um)).monospace());
+                    ui.end_row();
+                    let slope = st.riser.div(&st.going);
+                    ui.label("pitch r/g");
+                    ui.label(RichText::new(format!("{} ({:.1}°)", slope.fmt_frac(), slope.to_f64().atan().to_degrees())).monospace());
+                    ui.end_row();
+                });
+                ui.label(RichText::new(format!("n = {} and n−1 = {} are both smooth (a Størmer pair), so riser and run are pure group operations.", st.risers, st.risers - 1)).small().weak());
+            }
+            Sel::Roof(i) => {
+                let Some(r) = self.doc.roofs.get(i).cloned() else { return };
+                ui.label(RichText::new(format!("{} roof #{i} · on storey {}", r.kind.name(), r.level)).strong());
+                egui::Grid::new("insp").striped(true).show(ui, |ui| {
+                    row(ui, "centre x", &r.c.x, &self.doc);
+                    row(ui, "centre y", &r.c.y, &self.doc);
+                    row(ui, "half-width", &r.hx, &self.doc);
+                    row(ui, "half-depth", &r.hy, &self.doc);
+                    if r.kind != RoofKind::Flat {
+                        ui.label("pitch");
+                        ui.label(RichText::new(format!("{} ({:.2}°)", r.pitch.fmt_frac(), r.pitch.to_f64().atan().to_degrees())).monospace());
+                        ui.end_row();
+                        row(ui, "rise", &r.rise, &self.doc);
+                    }
+                    if let Some(rf) = &r.rafter {
+                        ui.label("rafter");
+                        ui.label(RichText::new(match rf.exact() {
+                            Some(e) => format!("{} U ∈ D_k (Pythagorean pitch)", e.fmt_frac()),
+                            None => format!("{} U ≈ {:.0} mm (surd)", rf.fmt(), rf.to_f64() * self.doc.unit.unit_m_f64() * 1000.0),
+                        }).monospace());
+                        ui.end_row();
+                    }
+                    let plan = r.hx.mul(&r.hy).mul(&Dim::int(4));
+                    ui.label("plan area");
+                    ui.label(RichText::new(format!("{} U²", plan.fmt_frac())).monospace());
+                    ui.end_row();
                 });
             }
             Sel::Column(i) => {
@@ -484,6 +685,19 @@ impl App {
             }
             Sel::Room(i) => {
                 let Some(r) = self.doc.rooms.get(i).cloned() else { return };
+                if ui.button("▲ Roof over room").on_hover_text("Uses the roof kind and pitch from the tool options").clicked() {
+                    self.checkpoint();
+                    let q = P2::new(r.min.x.clone(), r.min.y.clone());
+                    let res = self.doc.combine_commit("Room max x", &r.min.x, &r.w, false).and_then(|x| self.doc.combine_commit("Room max y", &r.min.y, &r.h, false).map(|y| (x.result, y.result)));
+                    match res {
+                        Ok((x1, y1)) => {
+                            if let Err(e) = self.doc.add_roof_rect(self.st.roof_kind, &q, &P2::new(x1, y1), self.st.pitch.clone(), r.level) {
+                                self.status = format!("✖ {e}");
+                            }
+                        }
+                        Err(e) => self.status = format!("✖ {}", e.reason),
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label("Room");
                     let mut name = r.name.clone();
@@ -522,6 +736,9 @@ impl App {
             Sel::Column(i) if i < self.doc.columns.len() => drop(self.doc.columns.remove(i)),
             Sel::Guide(i) if i < self.doc.guides.len() => drop(self.doc.guides.remove(i)),
             Sel::Room(i) if i < self.doc.rooms.len() => drop(self.doc.rooms.remove(i)),
+            Sel::Curve(i) if i < self.doc.curves.len() => drop(self.doc.curves.remove(i)),
+            Sel::Stair(i) if i < self.doc.stairs.len() => drop(self.doc.stairs.remove(i)),
+            Sel::Roof(i) if i < self.doc.roofs.len() => drop(self.doc.roofs.remove(i)),
             _ => {}
         }
     }
@@ -643,7 +860,9 @@ impl App {
             ui.separator();
             ui.label(RichText::new("Plan: wheel = zoom · middle/right drag = pan · Esc = cancel · Del = delete · Ctrl+Z / Ctrl+Y").small());
             ui.label(RichText::new("3D: left drag = orbit · right/middle drag = pan · wheel = zoom").small());
-            ui.label(RichText::new("Keys: S W R C O D G M switch tools").small());
+            ui.label(RichText::new("Keys: S W R C O D G M A I V T F switch tools").small());
+            ui.separator();
+            ui.label(RichText::new("Walls snap to the axes or to smooth slopes q:p with p²+q² smooth: L = d·√(p²+q²) is a group op (exact in D_k for Pythagorean slopes 4:3, 24:7). Circles, ovals and arcs keep radii on the multiplicative grid and angles on the angular grid (n/d turns); π stays symbolic. Stairs pick n risers from Størmer pairs (n, n−1 both smooth). Roof rise = pitch·run; rafters are surds."));
         });
         self.show_about = open;
     }
@@ -680,6 +899,7 @@ impl App {
         }
         if esc {
             self.pending = None;
+            self.arc = None;
             self.sel = None;
         }
         if let Some(t) = keys {

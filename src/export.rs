@@ -2,7 +2,7 @@
 
 use crate::model::Doc;
 use crate::smooth::{Dim, Q};
-use crate::view2d::wall_pieces;
+use crate::view2d::{wall_pieces, wall_quad};
 use std::fmt::Write as _;
 
 pub fn schedule_rows(doc: &Doc) -> Vec<[String; 7]> {
@@ -14,11 +14,27 @@ pub fn schedule_rows(doc: &Doc) -> Vec<[String; 7]> {
     };
     push("Plot".into(), "width", &doc.total_width());
     push("Plot".into(), "depth", &doc.plot_depth);
+    for (i, l) in doc.levels.iter().enumerate() {
+        let el = format!("Storey {i} ({})", l.name);
+        push(el.clone(), "elevation", &l.elevation);
+        push(el, "height", &l.height);
+    }
     for (i, w) in doc.walls.iter().enumerate() {
-        let el = format!("Wall {i}");
+        let el = format!("Wall {i} [S{}]", w.level);
         push(el.clone(), "a.x", &w.a.x);
         push(el.clone(), "a.y", &w.a.y);
-        push(el.clone(), "length", &w.length);
+        match &w.diag {
+            Some(dg) => {
+                push(el.clone(), "b.x", &w.b.x);
+                push(el.clone(), "b.y", &w.b.y);
+                push(el.clone(), &format!("leg unit d (slope {}:{})", dg.q, dg.p), &dg.d);
+                match dg.len.exact() {
+                    Some(l) => push(el.clone(), "length (Pythagorean)", &l),
+                    None => push(el.clone(), &format!("length² (L = {})", dg.len.fmt()), &dg.len.sq),
+                }
+            }
+            None => push(el.clone(), "length", &w.length),
+        }
         push(el.clone(), "thickness", &w.thick);
         push(el.clone(), "height", &w.height);
         for (j, o) in w.openings.iter().enumerate() {
@@ -41,6 +57,47 @@ pub fn schedule_rows(doc: &Doc) -> Vec<[String; 7]> {
     for r in &doc.rooms {
         push(r.name.clone(), "width", &r.w);
         push(r.name.clone(), "depth", &r.h);
+    }
+    for (i, c) in doc.curves.iter().enumerate() {
+        let el = format!("{:?} {i} [S{}]", c.kind, c.level);
+        push(el.clone(), "centre x", &c.c.x);
+        push(el.clone(), "centre y", &c.c.y);
+        push(el.clone(), "rx", &c.rx);
+        if c.rx != c.ry {
+            push(el.clone(), "ry", &c.ry);
+        }
+        if c.kind == crate::model::CurveKind::Arc {
+            push(el.clone(), "start (turns)", &c.a0);
+            push(el.clone(), "sweep (turns)", &c.sweep);
+        }
+        push(el.clone(), "thickness", &c.thick);
+        push(el, "height", &c.height);
+    }
+    for (i, st) in doc.stairs.iter().enumerate() {
+        let el = format!("Stair {i} [S{}] {} risers", st.level, st.risers);
+        push(el.clone(), "start x", &st.at.x);
+        push(el.clone(), "start y", &st.at.y);
+        push(el.clone(), "riser", &st.riser);
+        push(el.clone(), "going", &st.going);
+        push(el.clone(), "run", &st.run);
+        push(el, "width", &st.width);
+    }
+    for (i, r) in doc.roofs.iter().enumerate() {
+        let el = format!("{} roof {i} [S{}]", r.kind.name(), r.level);
+        push(el.clone(), "centre x", &r.c.x);
+        push(el.clone(), "centre y", &r.c.y);
+        push(el.clone(), "half-width", &r.hx);
+        push(el.clone(), "half-depth", &r.hy);
+        if r.kind != crate::model::RoofKind::Flat {
+            push(el.clone(), "pitch", &r.pitch);
+            push(el.clone(), "rise", &r.rise);
+        }
+        if let Some(rf) = &r.rafter {
+            match rf.exact() {
+                Some(l) => push(el.clone(), "rafter (exact)", &l),
+                None => push(el.clone(), &format!("rafter² (L = {})", rf.fmt()), &rf.sq),
+            }
+        }
     }
     rows
 }
@@ -67,26 +124,50 @@ pub fn dxf(doc: &Doc) -> String {
     for (a, b) in [([0.0, 0.0], [w, 0.0]), ([w, 0.0], [w, d]), ([w, d], [0.0, d]), ([0.0, d], [0.0, 0.0])] {
         line(&mut s, "PLOT", a, b);
     }
-    for wl in &doc.walls {
-        let t = wl.thick.to_f64() / 2.0;
-        for (a, b, op) in wall_pieces(wl) {
-            let layer = if op.is_some() { "OPENINGS" } else { "WALLS" };
-            let (lo, hi) = if wl.horizontal() {
-                let y = wl.a.y.to_f64();
-                ([a, y - t], [b, y + t])
-            } else {
-                let x = wl.a.x.to_f64();
-                ([x - t, a], [x + t, b])
-            };
-            let c = [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]];
-            for i in 0..4 {
-                line(&mut s, layer, c[i], c[(i + 1) % 4]);
-            }
+    let poly = |s: &mut String, layer: &str, pts: &[[f64; 2]], closed: bool| {
+        for k in 0..pts.len().saturating_sub(1) {
+            line(s, layer, pts[k], pts[k + 1]);
         }
+        if closed && pts.len() > 2 {
+            line(s, layer, pts[pts.len() - 1], pts[0]);
+        }
+    };
+    for wl in &doc.walls {
+        for (a, b, op) in wall_pieces(wl) {
+            let layer = format!("S{}_{}", wl.level, if op.is_some() { "OPENINGS" } else { "WALLS" });
+            poly(&mut s, &layer, &wall_quad(wl, a, b), true);
+        }
+    }
+    for c in &doc.curves {
+        let t = c.thick.to_f64() / 2.0;
+        let layer = format!("S{}_WALLS", c.level);
+        let (o, i) = (c.points(t), c.points(-t));
+        poly(&mut s, &layer, &o, false);
+        poly(&mut s, &layer, &i, false);
+        if !c.closed() {
+            line(&mut s, &layer, o[0], i[0]);
+            line(&mut s, &layer, *o.last().unwrap(), *i.last().unwrap());
+        }
+    }
+    for st in &doc.stairs {
+        let layer = format!("S{}_STAIRS", st.level);
+        let q = st.quad();
+        poly(&mut s, &layer, &q, true);
+        let u = st.dir_v();
+        let g = st.going.to_f64();
+        for k in 1..st.risers.saturating_sub(1) {
+            let o = [u[0] * g * k as f64, u[1] * g * k as f64];
+            line(&mut s, &layer, [q[0][0] + o[0], q[0][1] + o[1]], [q[1][0] + o[0], q[1][1] + o[1]]);
+        }
+    }
+    for r in &doc.roofs {
+        let layer = format!("S{}_ROOFS", r.level);
+        let (lo, hi) = crate::view2d::roof_rect(r);
+        poly(&mut s, &layer, &[[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]], true);
     }
     for c in &doc.columns {
         let [x, y] = c.at.f();
-        let _ = write!(s, "0\nCIRCLE\n8\nCOLUMNS\n10\n{}\n20\n{}\n30\n0\n40\n{}\n", mm(doc, x), mm(doc, y), mm(doc, c.diameter.to_f64() / 2.0));
+        let _ = write!(s, "0\nCIRCLE\n8\nS{}_COLUMNS\n10\n{}\n20\n{}\n30\n0\n40\n{}\n", c.level, mm(doc, x), mm(doc, y), mm(doc, c.diameter.to_f64() / 2.0));
     }
     s.push_str("0\nENDSEC\n0\nEOF\n");
     s
@@ -105,7 +186,11 @@ pub fn integer_grid(doc: &Doc) -> String {
     let walls: Vec<String> = doc.walls.iter().map(|w| format!("    {{\"a\": [{}, {}], \"b\": [{}, {}], \"t\": {}}}", iv(&w.a.x), iv(&w.a.y), iv(&w.b.x), iv(&w.b.y), iv(&w.thick))).collect();
     let _ = writeln!(s, "  \"walls\": [\n{}\n  ],", walls.join(",\n"));
     let cols: Vec<String> = doc.columns.iter().map(|c| format!("    {{\"at\": [{}, {}], \"d\": {}}}", iv(&c.at.x), iv(&c.at.y), iv(&c.diameter))).collect();
-    let _ = writeln!(s, "  \"columns\": [\n{}\n  ]\n}}", cols.join(",\n"));
+    let _ = writeln!(s, "  \"columns\": [\n{}\n  ],", cols.join(",\n"));
+    let curves: Vec<String> = doc.curves.iter().map(|c| format!("    {{\"kind\": \"{:?}\", \"c\": [{}, {}], \"rx\": {}, \"ry\": {}, \"a0_turn\": \"{}\", \"sweep_turn\": \"{}\"}}", c.kind, iv(&c.c.x), iv(&c.c.y), iv(&c.rx), iv(&c.ry), c.a0.fmt_frac(), c.sweep.fmt_frac())).collect();
+    let _ = writeln!(s, "  \"curves\": [\n{}\n  ],", curves.join(",\n"));
+    let levels: Vec<String> = doc.levels.iter().map(|l| format!("    {{\"name\": \"{}\", \"elevation\": {}, \"height\": {}}}", l.name, iv(&l.elevation), iv(&l.height))).collect();
+    let _ = writeln!(s, "  \"storeys\": [\n{}\n  ]\n}}", levels.join(",\n"));
     let _ = Q::int(0);
     s
 }

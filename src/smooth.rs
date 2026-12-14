@@ -989,6 +989,75 @@ pub fn default_secondary_units(subdivisions: u32) -> Vec<(String, Dim)> {
 }
 
 
+// ───────────────────────────── surds, slopes, consecutive smooth pairs ─────────────────────────────
+
+/// A length L given exactly by its square L² ∈ D_k. Diagonals and rafters live here: L² = d²·(p²+q²)
+/// is a pure group operation, L itself has half-integer exponents (an element of ½·Z^n).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Surd {
+    pub sq: Dim,
+}
+
+impl Surd {
+    /// The exact value in D_k when every exponent of L² is even.
+    pub fn exact(&self) -> Option<Dim> {
+        match &self.sq {
+            Dim::Zero => Some(Dim::Zero),
+            Dim::V(v) => v.iter().all(|e| e % 2 == 0).then(|| Dim::norm(v.iter().map(|e| e / 2).collect())),
+        }
+    }
+    pub fn to_f64(&self) -> f64 {
+        self.sq.to_f64().sqrt()
+    }
+    pub fn mul(&self, d: &Dim) -> Surd {
+        Surd { sq: self.sq.mul(&d.mul(d)) }
+    }
+    /// Split L = s·√r with r square-free (r ∈ D_k has exponents 0/1).
+    pub fn split(&self) -> (Dim, Dim) {
+        let v = self.sq.exps();
+        if self.sq.is_zero() {
+            return (Dim::Zero, Dim::one());
+        }
+        let s = Dim::norm(v.iter().map(|e| e.div_euclid(2)).collect());
+        let r = Dim::norm(v.iter().map(|e| e.rem_euclid(2)).collect());
+        (s, r)
+    }
+    /// "12·√2" or the exact value.
+    pub fn fmt(&self) -> String {
+        if let Some(e) = self.exact() {
+            return e.fmt_frac();
+        }
+        let (s, r) = self.split();
+        if s == Dim::one() { format!("√{}", r.fmt_frac()) } else { format!("{}·√{}", s.fmt_frac(), r.fmt_frac()) }
+    }
+}
+
+/// Directions q:p (x-leg : y-leg, coprime, both k-smooth) whose hypotenuse norm p²+q² is k-smooth, so a
+/// diagonal of leg unit d has the exact length L = d·√(p²+q²). Includes 1:1 (√2), 2:1 (√5), 4:3 (5 —
+/// Pythagorean, exact), 24:7 (25, exact) … The axes are not included. Sorted by angle in (0°, 90°).
+pub fn smooth_slopes(k: u32, max_leg: u64) -> Vec<(u64, u64)> {
+    let mut out = vec![];
+    for q in 1..=max_leg {
+        for p in 1..=max_leg {
+            if num_integer::gcd(p, q) != 1 {
+                continue;
+            }
+            let ok = |v: u64| factor_small(v as u128, k).is_some();
+            if ok(p) && ok(q) && ok(p * p + q * q) {
+                out.push((q, p));
+            }
+        }
+    }
+    out.sort_by(|a, b| (a.1 as f64).atan2(a.0 as f64).total_cmp(&(b.1 as f64).atan2(b.0 as f64)));
+    out
+}
+
+/// Størmer pairs: n with both n and n−1 k-smooth (finitely many for every k). A stair with n risers has
+/// n−1 treads, so riser = H·n⁻¹ and run = going·(n−1) are then both pure group operations.
+pub fn stormer(k: u32, lo: u64, hi: u64) -> Vec<u64> {
+    (lo.max(2)..=hi).filter(|&n| factor_small(n as u128, k).is_some() && factor_small((n - 1) as u128, k).is_some()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1138,5 +1207,24 @@ mod tests {
         assert_eq!(Q::new(5, 2).round().to_string(), "3");
         assert_eq!(Q::new(-5, 2).round().to_string(), "-3");
         assert_eq!(Q::new(7, 3).round().to_string(), "2");
+    }
+
+    #[test]
+    fn surds_slopes_stormer() {
+        let d = Dim::int(10);
+        // 4:3 is Pythagorean → exact 5·d
+        let l = Surd { sq: d.mul(&d) };
+        assert_eq!(l.exact(), Some(Dim::int(10)));
+        let l2 = Surd { sq: d.mul(&d).mul(&Dim::int(25)) };
+        assert_eq!(l2.exact(), Some(Dim::int(50)));
+        let l3 = Surd { sq: d.mul(&d).mul(&Dim::int(2)) };
+        assert_eq!(l3.exact(), None);
+        assert_eq!(l3.fmt(), "10·√2");
+        let sl = smooth_slopes(7, 24);
+        for s in [(1, 1), (2, 1), (1, 2), (4, 3), (3, 4), (24, 7), (7, 24), (3, 1), (7, 1)] {
+            assert!(sl.contains(&s), "{s:?}");
+        }
+        assert!(!sl.contains(&(3, 2)), "13 is not 7-smooth");
+        assert_eq!(stormer(7, 10, 30), vec![10, 15, 16, 21, 25, 28]);
     }
 }
